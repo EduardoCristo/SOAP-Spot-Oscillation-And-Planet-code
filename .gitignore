@@ -1,3 +1,4 @@
 SOAP/__pycache__
+tests/
 docs/notebooks/*.npz
 data/IAGatlas

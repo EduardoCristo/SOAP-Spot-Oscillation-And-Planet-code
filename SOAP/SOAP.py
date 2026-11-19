@@ -49,11 +49,41 @@ DEBUG = False
 
 
 def remove_units(*objs):
+    """Return unitless copies of the supplied objects as an iterator.
+
+    Each object is converted with :func:`SOAP.units.without_units`; attributes
+    that are Astropy quantities become their numeric values.
+
+    Parameters
+    ----------
+    *objs
+        Objects to copy without units.
+
+    Returns
+    -------
+    iterator
+        An iterator yielding one unitless copy per input object.
+    """
     return map(without_units, objs)
 
 
 class output:
-    """A simple object to hold SOAP outputs"""
+    """Container for the results returned by :meth:`Simulation.calculate_signal`.
+
+    Attributes
+    ----------
+    psi : array-like or None
+        Rotation phases used in the calculation.
+    flux : array-like or None
+        Relative stellar flux at each phase.
+    rv, rv_bconv, rv_flux : array-like or None
+        Total, convective-blueshift, and flux-effect radial velocities.
+    ccf_fwhm, ccf_bis, ccf_depth : array-like or None
+        CCF diagnostics. Some may be ``None`` when unavailable; depth is
+        currently returned as ``None`` by :meth:`Simulation.calculate_signal`.
+    itot_quiet, itot_flux : array-like or None
+        Quiet-star pixel profile and its integrated flux.
+    """
 
     __slots__ = [
         "psi",
@@ -69,6 +99,14 @@ class output:
     ]
 
     def __init__(self, **kwargs):
+        """Initialize all output fields to ``None``, then set supplied fields.
+
+        Parameters
+        ----------
+        **kwargs
+            Values for the documented output fields. Unknown field names are
+            rejected by the object's slots.
+        """
         # set defaults
         for attr in self.__slots__:
             setattr(self, attr, None)
@@ -77,7 +115,25 @@ class output:
             setattr(self, attr, val)
 
     def plot(self, ms=False, ax=None, fig=None, label=None):
-        """Make a simple plot of the quantities available in the output"""
+        """Plot flux and, when available, radial-velocity diagnostics.
+
+        Parameters
+        ----------
+        ms : bool, optional
+            Convert RV and FWHM axes to metres per second. Defaults to False.
+        ax : matplotlib.axes.Axes or sequence of Axes, optional
+            Existing axes to draw on. RV plots require four axes.
+        fig : matplotlib.figure.Figure, optional
+            Existing figure. For RV plots it must contain four axes.
+        label : str, optional
+            Label for the flux-only plot.
+
+        Returns
+        -------
+        matplotlib.axes.Axes or ndarray of Axes
+            The axes used for the plot. Flux-only output returns one Axes;
+            output with RVs returns four flattened Axes.
+        """
         import matplotlib.pyplot as plt
 
         def get_label(name, arr=None):
@@ -203,6 +259,26 @@ class output:
         simulate_errors=False,
         typical_error_rv=0.8 * units.ms,
     ):
+        """Write the RV and FWHM time series to a tab-separated RDB file.
+
+        The first column contains ``psi`` unless ``prot`` is supplied, in
+        which case it contains ``psi * prot``. This method does not save
+        spectra. When ``simulate_errors`` is true, Gaussian noise is added to
+        RV and FWHM using randomly generated uncertainties.
+
+        Parameters
+        ----------
+        filename : str or path-like
+            Destination filename.
+        prot : float, optional
+            Rotation period used to convert phase to elapsed time in the first
+            column.
+        simulate_errors : bool, optional
+            Whether to add random measurement noise. Defaults to False.
+        typical_error_rv : astropy.units.Quantity, optional
+            Typical RV uncertainty, defaulting to 0.8 m/s. The simulated FWHM
+            uncertainty is twice the generated RV uncertainty.
+        """
         header = "bjd\tvrad\tsvrad\tfwhm\tsfwhm\n"
         header += "---\t----\t-----\t----\t-----"
         fmt = ["%-9.5f"] + 4 * ["%-7.3f"]
@@ -234,68 +310,45 @@ class output:
 
 
 class Simulation:
+    """Configure and run stellar activity and transit simulations.
 
-    """
-    Simulation class for SOAP simulations.
-    This class encapsulates the configuration and execution of SOAP simulations, which model the photometric and spectroscopic effects of stellar activity and planetary transits on observed signals.
-    
-    Attributes:
-        star (SOAP.Star): 
-            The star to be simulated. Defaults to the Sun if not provided.
-        planet (SOAP.Planet): 
-            The planet to be simulated. Defaults to a template planet if not provided.
-        pixel (SOAP.CCF or SOAP.Spectrum): 
-            The CCF or spectrum for each pixel in the quiet star. Defaults to solar CCF.
-        pixel_ar (SOAP.CCF or SOAP.Spectrum): 
-            The CCF or spectrum for the spot(s). Defaults to solar spot CCF.
-        active_regions (list of SOAP.ActiveRegion): 
-            List of active regions to include in the simulation.
-        ring (SOAP.Ring): 
-            Optional ring system for the planet.
-        nrho (int): 
-            Resolution for the active region's circumference.
-        grid (int): 
-            Stellar grid resolution (grid x grid).
-        inst_reso (int): 
-            Spectrograph resolution.
-        wlll (float): 
-            Observation wavelength for temperature contrast by Planck's law, in Angstrom.
-        resample_spectra (int): 
-            Resample the quiet star and spot spectra by this amount. No effect if using a CCF.
-        interp_strategy (str): 
-            Strategy for interpolating pixel and pixel_ar to a common wavelength array.
-        verbose (bool): 
-            If True, prints additional information during simulation.
-    
-    Methods:
-        get_results(rv, CCFs, skip_fwhm=False, skip_bis=False):
-            Compute RV, FWHM, and BIS for a sequence of CCFs.
-        set(**kwargs):
-            Set multiple attributes of the simulation at once.
-        set_pixel(pixel, pixel_ar=None, pixel_plage=None):
-            Set the pixel, pixel_ar, and optionally pixel_plage for the simulation.
-        plot(psi=None, **kwargs):
-            Plot the simulation results.
-        visualize(output, plot_type, lim=None, ref_wave=0, plot_lims=None, show_data=True):
-            Visualize the simulation output.
-        visualize_animation(output, plot_type, lim=None, ref_wave=0, plot_lims=None, interval=100, repeat=True):
-            Create an animated visualization of the simulation.
-        plot_surface(psi=None, fig=None, colors=("m", "b"), plot_time=None):
-            Plot the stellar surface.
-        add_random_active_regions(N=2, plage=False):
-            Add N random active regions (spots or plages) to the simulation.
-        run_itot(skip_rv=False, cache=True):
-            Calculate the CCF and total flux for the quiet star.
-        calculate_signal(psi=None, skip_itot=True, skip_rv=False, skip_fwhm=False, skip_bis=False, renormalize_rv=True, save_ccf=False, template=None, itot=None, **kwargs):
-            Estimate photometric and spectroscopic effects for the simulation over a grid of stellar rotation phases.
-        config_export(simVar="sim", show_all=False):
-            Export the simulation configuration as a string for easy re-import.
-    
-    Properties:
-        _ccf_mode: Returns True if the simulation is in CCF mode.
-        has_planet: Returns True if a planet is present in the simulation.
-        has_active_regions: Returns True if active regions are present.
-        has_ring: Returns True if the planet has a ring system.
+    Parameters are documented in :meth:`__init__`. The planet's optional ring
+    is stored on ``simulation.planet.ring``. The class supports either CCF or
+    spectrum pixels.
+
+    Attributes
+    ----------
+    star : SOAP.Star
+        Star model used by the simulation.
+    planet : SOAP.Planet
+        Planet model, including its optional ring.
+    pixel : SOAP.CCF or SOAP.Spectrum
+        Quiet-star pixel profile. A CCF may be a single profile or a μ-indexed
+        grid created with ``CCFGrid`` or ``CCFFromSpectra``.
+    pixel_ar : SOAP.CCF, SOAP.Spectrum, or None
+        Active-region pixel profile. CCF grids are interpolated at each
+        surface point's projected μ in the same way as the quiet profile.
+    active_regions : list of SOAP.ActiveRegion
+        Active regions included in the simulation.
+    nrho : int
+        Circumference sampling resolution for active regions.
+    grid : int
+        Stellar surface grid size along each dimension.
+    inst_reso : float
+        Instrument resolving power used to convolve spectra.
+    wlll : float
+        Wavelength used for Planck temperature contrasts, in Angstrom.
+    verbose : bool
+        Whether to print progress messages.
+
+    Methods
+    -------
+    calculate_signal
+        Calculate flux and spectroscopic signals over rotation phases.
+    run_itot
+        Calculate or retrieve the quiet-star integrated profile and flux.
+    config_export
+        Return configuration assignments as a Python source string.
     """
 
 
@@ -315,7 +368,46 @@ class Simulation:
         interp_strategy="spot2quiet",
         verbose=False
     ):
+        """Create a simulation and prepare its pixel profiles.
 
+        Parameters
+        ----------
+        star : SOAP.Star, optional
+            Star model. Defaults to the package's solar model.
+        planet : SOAP.Planet, False, or None, optional
+            Planet model. ``None`` uses the default planet; ``False`` uses the
+            default planet with its radius set to zero. Its mass is set to zero
+            when :attr:`has_planet` is evaluated.
+        pixel : SOAP.CCF, SOAP.Spectrum, or ``"CCF"``, optional
+            Quiet-star pixel profile. ``"CCF"`` selects the default solar CCF.
+            A CCF grid can be supplied as ``CCFGrid`` or as a
+            ``CCFFromSpectra`` result generated from a μ-grid spectrum.
+        pixel_ar : SOAP.CCF, SOAP.Spectrum, ``"CCF"``, or None, optional
+            Active-region profile. ``"CCF"`` selects the default active-region
+            CCF; ``None`` disables an active-region profile.
+        active_regions : iterable of SOAP.ActiveRegion, optional
+            Active regions to include. Defaults to the package's default list.
+        ring : SOAP.Ring, optional
+            Ring to attach to ``planet.ring``. Ring simulations currently emit
+            a warning that the implementation has not been tested.
+        nrho : int, optional
+            Number of samples used around each active-region circumference.
+        grid : int, optional
+            Number of cells along each dimension of the stellar surface grid.
+        inst_reso : float, optional
+            Instrument resolving power used to convolve input spectra.
+        wlll : float, optional
+            Wavelength for temperature-contrast Planck calculations, in
+            Angstrom.
+        resample_spectra : int, optional
+            Keep every Nth sample when resampling input spectra. Has no effect
+            in CCF mode.
+        interp_strategy : {"spot2quiet", "quiet2spot"}, optional
+            When spectrum lengths differ, interpolate the active-region
+            spectrum onto the quiet-star grid or vice versa.
+        verbose : bool, optional
+            Print progress messages during setup and calculations.
+        """
         self.star = star
         self.planet = planet
         self.verbose=verbose
@@ -406,9 +498,29 @@ class Simulation:
     # CCF mode or spectrum mode?
     @property
     def _ccf_mode(self):
+        """Whether the quiet-star pixel profile is a CCF (internal helper)."""
         return issubclass(self.pixel.__class__, classes.CCF)
 
     def get_results(self, rv, CCFs, skip_fwhm=False, skip_bis=False):
+        """Measure RV, FWHM, and BIS for a stack of cross-correlation functions.
+
+        Parameters
+        ----------
+        rv : array-like
+            Radial-velocity coordinates shared by all CCFs.
+        CCFs : array-like, shape (n_phase, n_rv)
+            One CCF per phase.
+        skip_fwhm, skip_bis : bool, optional
+            Skip diagnostic calculations. BIS is skipped when ``skip_bis`` is
+            true. FWHM is skipped only when both flags are true; setting only
+            ``skip_fwhm`` does not currently skip its calculation.
+
+        Returns
+        -------
+        tuple of ndarray
+            Arrays of RV, FWHM, and BIS values, in that order. A skipped
+            diagnostic is returned as zeros.
+        """
         # Initialize arrays to store the results
         RVs = np.empty(CCFs.shape[0])
         FWHMs = np.empty(CCFs.shape[0])
@@ -435,12 +547,14 @@ class Simulation:
 
     @property
     def has_planet(self):
+        """Whether the configured planet has a nonzero radius."""
         if self.planet.Rp == 0:
             self.planet.Mp = 0
         return self.planet.Rp > 0.0
 
     @property
     def has_active_regions(self):
+        """Whether any active region is enabled and has nonzero size."""
         counter = False
         for ar in self.active_regions:
             counter += bool(ar.size * ar.check)
@@ -448,6 +562,7 @@ class Simulation:
 
     @property
     def has_ring(self):
+        """Whether the planet has a ring attached."""
         return self.planet.has_ring
 
     def __repr__(self):
@@ -467,7 +582,14 @@ class Simulation:
             )
 
     def set(self, **kwargs):
-        """Set (several) attributes of the simulation at once"""
+        """Set existing simulation attributes by name.
+
+        Parameters
+        ----------
+        **kwargs
+            Attribute names and replacement values. Unknown names are printed
+            and ignored.
+        """
         for k, v in kwargs.items():
             try:
                 getattr(self, k)
@@ -476,15 +598,22 @@ class Simulation:
                 print(f'attribute "{k}" does not exist')
 
     def set_pixel(self, pixel, pixel_ar=None, pixel_plage=None):
-        """Set this simulation's pixel
+        """Replace the quiet-star and active-region pixel profiles.
 
         Args:
             pixel (SOAP.CCF or SOAP.Spectrum):
-                The CCF or spectrum for each pixel in the quiet star
+                CCF or spectrum for each quiet-star pixel.
             pixel_ar (SOAP.CCF or SOAP.Spectrum):
-                The CCF for the spots
+                Optional CCF or spectrum for active regions. When omitted, the
+                current active-region profile is retained.
             pixel_plage (SOAP.CCF or SOAP.Spectrum):
-                The CCF for the plages
+                Reserved; supplying a value raises ``NotImplementedError``.
+
+        Notes
+        -----
+        This replaces the profiles and invalidates the cached quiet-star
+        integration. It does not repeat the convolution or resampling performed
+        by the constructor.
         """
         pixel.vrot = self.star.vrot
         self.pixel = pixel
@@ -501,6 +630,21 @@ class Simulation:
         self.star._pixel_ar = self.pixel_ar
 
     def plot(self, psi=None, **kwargs):
+        """Plot the simulation using :func:`SOAP.plots.plot_simulation`.
+
+        Parameters
+        ----------
+        psi : array-like, optional
+            Phases to display. Defaults to the plotting helper's behavior.
+        **kwargs
+            Additional keyword arguments passed to the plotting helper.
+
+        Returns
+        -------
+        animation or None
+            Returns the animation when one is created; otherwise this wrapper
+            returns ``None``.
+        """
         fig, axs, ani = plots.plot_simulation(self, psi=psi, **kwargs)
         if ani is not None:
             return ani
@@ -508,6 +652,11 @@ class Simulation:
     def visualize(
         self, output, plot_type, lim=None, ref_wave=0, plot_lims=None, show_data=True
     ):
+        """Create a static visualization of a simulation output.
+
+        Parameters are forwarded to :func:`SOAP.visualizer.visualize` along
+        with this simulation instance.
+        """
         return visualize(self, output, plot_type, lim, ref_wave, plot_lims, show_data)
 
     def visualize_animation(
@@ -519,12 +668,41 @@ class Simulation:
         plot_lims=None,
         interval=100,
         repeat=True,
+        frame_step=1,
     ):
+        """Create an animated visualization of a simulation output.
+
+        Other arguments are forwarded to
+        :func:`SOAP.visualizer.animate_visualization`. ``frame_step`` renders
+        every Nth output sample, reducing the time needed to generate notebook
+        HTML. It defaults to 1 (all samples).
+        """
         return animate_visualization(
-            self, output, plot_type, lim, ref_wave, plot_lims, interval, repeat
+            self,
+            output,
+            plot_type,
+            lim,
+            ref_wave,
+            plot_lims,
+            interval,
+            repeat,
+            frame_step=frame_step,
         )
 
     def plot_surface(self, psi=None, fig=None, colors=("m", "b"), plot_time=None):
+        """Plot the visible stellar surface and active regions.
+
+        Parameters
+        ----------
+        psi : float, optional
+            Rotation phase to display.
+        fig : matplotlib.figure.Figure, optional
+            Figure to draw on.
+        colors : tuple, optional
+            Colors used for the surface and active regions.
+        plot_time : float, optional
+            Time value forwarded to the surface plotting helper.
+        """
         plots.plot_surface(self, psi, fig, colors, plot_time)
 
     def add_random_active_regions(self, N=2, plage=False):
@@ -534,9 +712,13 @@ class Simulation:
 
         Args:
             N (int):
-                Number of active regions to add
+                Number of regions to append.
             plage (bool):
-                Whether to add plages or spots
+                If true, mark the new regions as plages; otherwise add spots.
+
+        Returns
+        -------
+        None
         """
         for _ in range(N):
             AR = ActiveRegion.random()
@@ -545,7 +727,23 @@ class Simulation:
             self.active_regions.append(AR)
 
     def run_itot(self, skip_rv=False, cache=True):
-        """Calculate the CCF and the total flux for the quiet star"""
+        """Calculate or retrieve the quiet-star integrated profile and flux.
+
+        Parameters
+        ----------
+        skip_rv : bool, optional
+            In CCF mode, skip disk-integrated CCF calculation and return a zero
+            profile while still calculating the quiet-star flux.
+        cache : bool, optional
+            Reuse the cached result when available and store a newly calculated
+            result. If false, always recalculate and leave ``itot_cached``
+            unchanged.
+
+        Returns
+        -------
+        tuple of ndarray
+            Quiet-star integrated pixel profile and total flux.
+        """
         if cache and self.itot_cached:
             return self.pixel_quiet, self.flux_quiet
 
@@ -554,6 +752,7 @@ class Simulation:
             t1 = time.time()
         if self._ccf_mode:
             pixel = without_units(self.pixel)
+            ccf_profiles, ccf_mu = pixel.profiles_by_mu
             if skip_rv:
                 pixel_quiet = np.zeros(pixel.n_v)
                 flux_quiet = stspnumba.itot_flux(star.coeffs, star.law, self.grid)
@@ -568,7 +767,8 @@ class Simulation:
                     self.star.cb1,
                     self.grid,
                     pixel.rv,
-                    pixel.intensity,
+                    ccf_profiles,
+                    ccf_mu,
                     pixel.v_interval,
                     pixel.n_v,
                 )
@@ -613,30 +813,66 @@ class Simulation:
         save_ccf=False,
         template=None,
         itot=None,
-        n_sub=4,
+        n_sub_AR=1,
+        n_sub_Planet=1,
         **kwargs,
     ):
         """
-        Estimates the photometric and spectroscopic effects for a simulation over a grid of stellar rotation phases.
+        Calculate photometric and spectroscopic signals over rotation phases.
 
-        Attributes:
-            psi (array_like): Phases at which the signals will be calculated (in units of the stellar rotation period).
-            skip_itot (bool): If True, only calculate the quiet star once and cache it.
-            skip_rv (bool): If True, skip calculating the RV signal.
-            skip_fwhm (bool): If True, skip calculating the FWHM signal.
-            skip_bis (bool): If True, skip calculating the BIS signal.
-            renormalize_rv (bool): If True, set RV when the spot is not visible to 0.
-            save_ccf (bool): If True, save the output CCFs to a file.
-            template (dict): Input spectrum to construct the CCF. Must contain: "wave" (nm) and "flux" arrays.
-            itot (tuple): Precomputed quiet star pixel and flux to use instead of recalculating.
-            n_sub (int): Number of grid sub-division for active regions
-            **kwargs: Additional keyword arguments.
+        Parameters
+        ----------
+        psi : array-like, optional
+            Rotation phases, measured in rotation periods. Defaults to the
+            package's standard phase grid. Astropy quantities are accepted;
+            their numeric values are used.
+        skip_itot : bool, optional
+            Allow reuse of a cached quiet-star integration and cache a newly
+            computed one. Set false to force recalculation without caching.
+        skip_rv : bool, optional
+            Skip velocity-profile calculations and return flux-only output.
+        skip_fwhm, skip_bis : bool, optional
+            Skip CCF diagnostic calculations. BIS is skipped when
+            ``skip_bis`` is true. FWHM is skipped only when both flags are
+            true; setting only ``skip_fwhm`` does not currently skip it.
+        skip_shadow : bool, optional
+            Do not retain the planet's integrated shadow profile. Set false to
+            store it in ``self.pixel_shadow`` when a planet is simulated.
+        renormalize_rv : bool, optional
+            Subtract the baseline RV (and requested FWHM/BIS baselines) at a
+            phase where the flux-effect and convective-effect RVs coincide.
+        save_ccf : bool, optional
+            Reserved for compatibility; currently unused and does not save
+            CCFs.
+        template : dict, optional
+            In spectrum mode, template arrays used to construct CCFs. Provide
+            ``"wave"`` and ``"flux"`` arrays. Template wavelengths must use
+            the same units as ``self.pixel.wave`` and overlap its wavelength
+            range; their sampling grid may differ.
+        itot : tuple of (array-like, float), optional
+            Precomputed quiet-star profile and integrated flux. When supplied,
+            these are used instead of calling :meth:`run_itot`.
+        n_sub_AR : int, optional
+            Number of subcells per side for active-region scans; must be a
+            positive integer.
+        n_sub_Planet : int, optional
+            Number of subcells per side for planet scans; must be a positive
+            integer.
+        **kwargs
+            Accepted for compatibility but currently ignored.
 
-        Returns:
-            output: Instance containing psi, flux, rv, rv_bconv, rv_flux, ccf_fwhm, ccf_bis, ccf_depth, itot_quiet, and itot_flux as attributes.
+        Returns
+        -------
+        output
+            Result container with ``psi`` and relative ``flux``. Unless
+            ``skip_rv`` is true, it also includes ``rv``, ``rv_bconv``,
+            ``rv_flux``, ``ccf_fwhm``, ``ccf_bis``, and the quiet-star
+            integration fields. ``ccf_depth`` is currently ``None``.
 
-        Raises:
-            ValueError: If input parameters are invalid.
+        Raises
+        ------
+        ValueError
+            If either subcell sampling count is not a positive integer.
         """
         # deal with the phases array
         if psi is None:
@@ -644,6 +880,11 @@ class Simulation:
         psi = np.atleast_1d(psi)
         if has_unit(psi):
             psi = psi.value
+
+        if not isinstance(n_sub_AR, (int, np.integer)) or n_sub_AR < 1:
+            raise ValueError("n_sub_AR must be a positive integer.")
+        if not isinstance(n_sub_Planet, (int, np.integer)) or n_sub_Planet < 1:
+            raise ValueError("n_sub_Planet must be a positive integer.")
 
         star, planet = remove_units(self.star, self.planet)
         active_regions = list(remove_units(*self.active_regions))
@@ -709,7 +950,7 @@ class Simulation:
                 ring,
                 self._ccf_mode,
                 skip_rv,
-                n_sub
+                n_sub_AR
             )
             flux_spot = out[0]
             if DEBUG:
@@ -736,15 +977,16 @@ class Simulation:
             pixel_bconv = pixel_bconv - pixel_ar_bconv
             # CCF of the star affected by the total effect of active regions
             pixel_tot = pixel_tot - pixel_ar_tot
-            if DEBUG:
-                if skip_rv == False:
-                    plt.close()
-                    print("Effect of the spot in the spectra")
-                    plt.plot(pixel_ar_tot.T / np.max(pixel_ar_tot, axis=1))
-                    plt.plot(pixel_tot.T / np.max(pixel_tot, axis=1), "--")
-                    plt.show()
-                else:
-                    None
+            # pixel_tot_ar=dpcy(pixel_tot)
+            # if DEBUG:
+            #     if skip_rv == False:
+            #         plt.close()
+            #         print("Effect of the spot in the spectra")
+            #         plt.plot(pixel_ar_tot.T / np.max(pixel_ar_tot, axis=1))
+            #         plt.plot(pixel_tot.T / np.max(pixel_tot, axis=1), "--")
+            #         plt.show()
+            #     else:
+            #         None
         if DEBUG:
             t2 = time.time()
             print("finished spot_scan_npsi, took %f sec" % (t2 - t1))
@@ -791,6 +1033,7 @@ class Simulation:
                     self.star.diffrotB,
                     self.star.diffrotC,
                     self.star.cb1,
+                    n_sub_Planet,
                 )
 
                 if DEBUG:
@@ -802,6 +1045,7 @@ class Simulation:
                 t1 = time.time()
 
                 # calculate the flux and CCF contribution from the planet
+                ccf_profiles, ccf_mu = pixel.profiles_by_mu
                 out = stspnumba.planet_scan_ndate(
                     star.vrot,
                     star.incl,
@@ -811,7 +1055,7 @@ class Simulation:
                     star.law,
                     self.grid,
                     pixel.rv,
-                    pixel.intensity,
+                    ccf_profiles,
                     pixel.v_interval,
                     pixel.n_v,
                     pixel.n,
@@ -832,6 +1076,8 @@ class Simulation:
                     self.star.diffrotB,
                     self.star.diffrotC,
                     self.star.cb1,
+                    n_sub_Planet,
+                    pixel_mu=ccf_mu,
                 )
                 if DEBUG:
                     import matplotlib.pyplot as plt
@@ -868,34 +1114,10 @@ class Simulation:
         self.pixel_flux = pixel_flux = (pixel_flux.T / np.max(pixel_flux, axis=1)).T
         self.pixel_bconv = pixel_bconv = (pixel_bconv.T / np.max(pixel_bconv, axis=1)).T
         self.pixel_tot = pixel_tot = (pixel_tot.T / np.max(pixel_tot, axis=1)).T
-
-        if skip_shadow==False:
-            from copy import deepcopy as dpcy
-            no_planet=dpcy(self.planet)
-            no_planet.Rp=0
-            no_planet=without_units(no_planet)
-            if len(active_regions) != 0:
-                out_np = stspnumba.active_region_contributions(
-                    psi,
-                    star,
-                    active_regions,
-                    pixel,
-                    pixel_ar,
-                    self.grid,
-                    self.nrho,
-                    self.wlll,
-                    no_planet,
-                    ring,
-                    self._ccf_mode,
-                    skip_rv,
-                    n_sub
-                )
-                pixel_tot_np = np.tile(pixel_quiet, (psi.size, 1)) - out_np[3]
-            else:
-                pixel_tot_np=np.tile(pixel_quiet, (psi.size, 1))
-            self.pixel_shadow=((pixel_tot_np-save_pixel_tot).T/np.max(save_pixel_tot)).T
-            
-
+        if self.has_planet and not skip_shadow:
+            # Keep this in integrated-spectrum units for comparison with the
+            # out-of-transit minus in-transit spectral shadow.
+            self.pixel_shadow = pixel_planet.T
 
         if self._ccf_mode:
             out = stspnumba.clip_ccfs(
@@ -1096,10 +1318,12 @@ class Simulation:
                 psi_out = planet_phases[phase_mask]
 
                 slope_coefs = np.polyfit(psi_out, rv_tot_out, deg=1)
-                slope_flux_coefs= np.polyfit(psi_out, FLUXstar[phase_mask].value, deg=1)
+                slope_flux_coefs = np.polyfit(
+                    psi_out, FLUXstar[phase_mask].value, deg=1
+                )
 
                 slope_rvs = slope_coefs[0] * planet_phases + slope_coefs[1]
-                slope_flux= slope_flux_coefs[0] * planet_phases + slope_flux_coefs[1]
+                slope_flux = slope_flux_coefs[0] * planet_phases + slope_flux_coefs[1]
 
                 if DEBUG == True:
                     print("Slopes coefficients out-of-transit")
@@ -1110,10 +1334,11 @@ class Simulation:
                     print(slope_rvs)
 
                 if self._ccf_mode==False:
-
                     corr_pixel_flux = np.array(
                         [
-                            stspnumba.doppler_shift(pixel.wave, pixel_tot[i], -slope_rvs[i]*1000)
+                            stspnumba.doppler_shift(
+                                pixel.wave, pixel_tot[i], -slope_rvs[i] * 1000
+                            )
                             for i in range(len(pixel_tot))
                         ]
                     )
@@ -1124,20 +1349,24 @@ class Simulation:
                             for i in range(len(pixel_tot))
                         ]
                     )
-                # Carefull! When we have an active region, the master out does not correspond to pflux, the user must make it manually!
                 flux_weighted_spectra = np.array(
                     [
-                        corr_pixel_flux[j] * FLUXstar[j]/slope_flux[j]
+                        corr_pixel_flux[j] * FLUXstar[j] / slope_flux[j]
                         for j in range(len(corr_pixel_flux))
                     ]
                 )
-
-                self.master_out_fw = np.mean(flux_weighted_spectra[phase_mask], axis=0)
+                self.master_out_fw = np.mean(
+                    flux_weighted_spectra[phase_mask], axis=0
+                )
                 self.integrated_spectra_fw = flux_weighted_spectra
 
-                master_out = np.mean(corr_pixel_flux[phase_mask], axis=0)
-                self.pixel_trans = corr_pixel_flux / master_out
+                master_out_trans = np.mean(
+                    corr_pixel_flux[phase_mask], axis=0
+                )
+                self.pixel_trans = corr_pixel_flux / master_out_trans
                 self.integrated_spectra = corr_pixel_flux
+                if not skip_shadow:
+                    self.pixel_shadow = pixel_planet.T
             else:
                 None
 
@@ -1192,7 +1421,27 @@ class Simulation:
 
     def config_export(self, simVar="sim", show_all=False):
         """
-        Return list (as string) of all variables that can easily be re-imported.
+        Return configuration assignments as a Python source string.
+
+        Parameters
+        ----------
+        simVar : str, optional
+            Variable name to use for the simulation in the generated
+            assignments. Defaults to ``"sim"``.
+        show_all : bool, optional
+            Include internal and derived attributes when true. By default,
+            selected cached or internal fields are omitted.
+
+        Returns
+        -------
+        str
+            Python statements that assign the exported configuration to
+            ``simVar``.
+
+        Raises
+        ------
+        TypeError
+            If ``simVar`` is not a string.
         """
 
         if type(simVar) is not str:

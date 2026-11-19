@@ -232,6 +232,89 @@ def levenberg_marquardt(a,b,rv, ccf, p0):
     )
     return res.x
 
+def gaussian_initial_guess(rv, ccf):
+    """
+    Robust initial guess for a Gaussian absorption CCF.
+
+    Parameters
+    ----------
+    rv : ndarray
+        RV grid.
+
+    ccf : ndarray
+        CCF values.
+
+    Returns
+    -------
+    p0 : ndarray
+        [A, mu, sigma, C]
+    """
+
+    # ---------------------------------------------------------
+    # Continuum
+    # ---------------------------------------------------------
+
+    c = np.percentile(ccf, 95.0)
+
+    # ---------------------------------------------------------
+    # Absorption depth
+    # ---------------------------------------------------------
+
+    depth = c - ccf
+
+    # Remove small/noisy negative values
+    weights = np.maximum(depth, 0.0)
+
+    # ---------------------------------------------------------
+    # Amplitude
+    # ---------------------------------------------------------
+
+    A = np.min(ccf) - c
+
+    # ---------------------------------------------------------
+    # Centre
+    #
+    # Weighted centroid is much less sensitive to a single
+    # noisy minimum than argmin().
+    # ---------------------------------------------------------
+
+    weight_sum = np.sum(weights)
+
+    if weight_sum > 0.0:
+
+        mu = np.sum(
+            rv * weights
+        ) / weight_sum
+
+    else:
+
+        mu = rv[np.argmin(ccf)]
+
+    # ---------------------------------------------------------
+    # Sigma from weighted second moment
+    # ---------------------------------------------------------
+
+    if weight_sum > 0.0:
+
+        variance = np.sum(
+            weights * (rv - mu) ** 2
+        ) / weight_sum
+
+        sigma = np.sqrt(
+            max(variance, 1e-6)
+        )
+
+    else:
+
+        # fallback
+        sigma = 3.0
+
+    return np.array([
+        A,
+        mu,
+        sigma,
+        c,
+    ])
 
 def compute_rv_fwhm(rv: np.ndarray, ccf: np.ndarray):
     """Fit a Gaussian to rv, ccf and return the estimated RV and FWHM"""
@@ -240,8 +323,12 @@ def compute_rv_fwhm(rv: np.ndarray, ccf: np.ndarray):
         jacobian_gaussian,
         rv,
         ccf,
-        np.array([abs(np.max(ccf) - np.min(ccf)), rv[np.argmin(ccf)], 3, np.max(ccf)]),
-    )
+        gaussian_initial_guess(rv,ccf))
+    # import matplotlib.pyplot as plt
+    # plt.plot(rv,ccf,".k")
+    # plt.plot(rv,gaussian(rv,res),".r")
+    # plt.plot(rv,gaussian(rv,np.array([np.min(ccf)-np.max(ccf),0, 3,np.max(ccf)])),".g")
+    # plt.show()
     return res[1], 2 * np.sqrt(2 * np.log(2)) * res[2]
 
 
@@ -252,8 +339,7 @@ def compute_rv(rv: np.ndarray, ccf: np.ndarray):
         jacobian_gaussian,
         rv,
         ccf,
-        np.array([abs(np.max(ccf) - np.min(ccf)), rv[np.argmin(ccf)], 3, np.max(ccf)]),
-    )
+        gaussian_initial_guess(rv,ccf))
     return res[1]
 
 
@@ -265,7 +351,11 @@ def compute_rv_fwhm_bis(rv: np.ndarray, ccf: np.ndarray):
         jacobian_gaussian,
         rv,
         ccf,
-        np.array([np.min(ccf) - np.max(ccf), rv[np.argmin(ccf)], 3, np.max(ccf)]),
-    )
+        gaussian_initial_guess(rv,ccf))
+    # import matplotlib.pyplot as plt
+    # plt.plot(rv,ccf,".k")
+    # plt.plot(rv,gaussian(rv,res),".r")
+    # plt.plot(rv,gaussian(rv,np.array([np.min(ccf)-np.max(ccf),0, 3,np.max(ccf)])),".g")
+    # plt.show()
     bis = BIS_HARPS(rv, ccf, res)
     return res[1], 2 * np.sqrt(2 * np.log(2)) * res[2], -bis

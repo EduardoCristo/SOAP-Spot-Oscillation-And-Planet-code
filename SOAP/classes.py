@@ -7,7 +7,6 @@ from pathlib import Path
 import numpy as np
 from airvacuumvald import vacuum_to_air
 from astropy.io import fits
-from expecto import get_spectrum
 from scipy.interpolate import RegularGridInterpolator
 import numba
 
@@ -513,6 +512,18 @@ class Planet:
         set_object_attributes(self, kwargs)
 
 
+def _normalize_ccf_to_continuum(profile):
+    """Normalize a downward CCF using the median of its upper decile."""
+    profile = np.asarray(profile, dtype=np.float64)
+    if profile.ndim != 1 or profile.size == 0 or np.any(~np.isfinite(profile)):
+        raise ValueError("CCF profiles must be finite, non-empty 1D arrays.")
+    continuum_cut = np.percentile(profile, 90.0)
+    continuum = np.median(profile[profile >= continuum_cut])
+    if not np.isfinite(continuum) or continuum <= 0:
+        raise ValueError("Cannot normalize a CCF with a non-positive continuum.")
+    return profile / continuum
+
+
 class CCF:
     """
     Initialize the CCF object.
@@ -521,11 +532,18 @@ class CCF:
         rv (array-like):
             Radial velocity array where the CCF is defined [km/s or astropy unit].
         intensity (array-like):
-            CCF intensity array.
+            CCF intensity array, or ``(n_mu, n_rv)`` profiles when ``mu`` is
+            supplied.
         normalize (bool, optional):
-            If True, normalize the CCF by its median. Default is True.
+            If True, normalize the CCF to its continuum, estimated from the
+            median of the upper 10% of the RV samples. The RV grid should
+            include continuum samples outside the absorption trough. Default
+            is True.
     convolved (bool, optional):
         If True, indicates that the CCF is already convolved with the instrumental profile. Default is False.
+        mu (array-like, optional):
+            Coordinates for a 2D CCF grid with shape ``(n_mu, n_rv)``. When
+            provided, ``intensity`` is stored as a μ-dependent profile grid.
 
     Attributes:
         rv (array-like):
@@ -548,13 +566,38 @@ class CCF:
     _ccf: bool = True
 
     @maybe_quantity_input(rv=kms)
-    def __init__(self, rv, intensity, normalize=True, convolved=False):
+    def __init__(self, rv, intensity, normalize=True, convolved=False, mu=None):
 
         self.rv = rv
-        if normalize:
-            self.intensity = intensity / np.median(intensity)
+        intensity = np.asarray(intensity, dtype=np.float64)
+        if intensity.ndim == 1:
+            if mu is not None:
+                raise ValueError("mu is only valid for a grid of CCF profiles.")
+            if normalize:
+                self.intensity = _normalize_ccf_to_continuum(intensity)
+            else:
+                self.intensity = intensity
+            self.intensity_grid = None
+            self.mu = None
+        elif intensity.ndim == 2:
+            if mu is None:
+                raise ValueError("A 2D CCF grid requires its mu coordinates.")
+            mu = np.asarray(mu, dtype=np.float64)
+            if mu.ndim != 1 or mu.size != intensity.shape[0]:
+                raise ValueError("mu must contain one coordinate per CCF profile.")
+            if np.any(~np.isfinite(mu)) or np.any(np.diff(mu) <= 0):
+                raise ValueError("mu values must be finite and strictly increasing.")
+            if intensity.shape[1] != len(rv):
+                raise ValueError("Each CCF profile must match the RV grid length.")
+            if normalize:
+                intensity = np.ascontiguousarray(
+                    [_normalize_ccf_to_continuum(profile) for profile in intensity]
+                )
+            self.intensity_grid = np.ascontiguousarray(intensity)
+            self.mu = np.ascontiguousarray(mu)
+            self.intensity = self.intensity_grid[self.mu.size // 2].copy()
         else:
-            self.intensity = intensity
+            raise ValueError("CCF intensity must be a 1D profile or 2D mu grid.")
         self.convolved = convolved
         self.n = len(self.rv)  # Number of points of the CCF
         self.step = self.rv[1] - self.rv[0]
@@ -610,8 +653,53 @@ class CCF:
 
         if ax is None:
             _, ax = plt.subplots(1, 1)
-        ax.plot(self.rv, self.intensity, label=str(self), **kwargs)
+        if self.intensity_grid is None:
+            ax.plot(self.rv, self.intensity, label=str(self), **kwargs)
+        else:
+            for mu, profile in zip(self.mu, self.intensity_grid):
+                ax.plot(self.rv, profile, label=f"μ={mu:g}", **kwargs)
         ax.set(ylabel="CCF", xlabel=f"RV [{self._rv_units}]")
+
+    @property
+    def profiles_by_mu(self):
+        """CCF profiles as ``(n_mu, n_rv)`` plus their μ coordinates.
+
+        A single CCF is represented by one row at μ=0.5 so simulations can
+        use the same interpolation interface for single profiles and grids.
+        """
+        if self.intensity_grid is not None:
+            return self.intensity_grid, self.mu
+        return self.intensity[None, :], np.array([0.5], dtype=np.float64)
+
+
+class CCFGrid(CCF):
+    """A CCF profile grid indexed by projected disk-center angle μ.
+
+    Parameters
+    ----------
+    rv : array-like
+        Shared radial-velocity grid.
+    intensity : array-like, shape (n_mu, n_rv)
+        One CCF profile per μ coordinate.
+    mu : array-like
+        Strictly increasing μ coordinates, with one value per profile.
+    normalize, convolved
+        Passed to :class:`CCF`.
+    """
+
+    def __init__(self, rv, intensity, mu, normalize=True, convolved=False):
+        super().__init__(
+            rv, intensity, normalize=normalize, convolved=convolved, mu=mu
+        )
+
+    def at_mu(self, mu):
+        """Linearly interpolate the CCF at μ, clamping beyond grid endpoints."""
+        if not np.isfinite(mu):
+            raise ValueError("mu must be finite.")
+        profile = _blend_rows(
+            float(mu), self.mu, np.ascontiguousarray(self.intensity_grid)
+        )
+        return CCF(self.rv, profile, normalize=False, convolved=self.convolved)
 
 
 class solarCCF(CCF):
@@ -1287,6 +1375,8 @@ class PHOENIX(Spectrum):
                         pass
         else:
             pass
+        from expecto import get_spectrum
+
         if ar:
             spectrum = get_spectrum(
                 T_eff=teff + contrast, log_g=logg, Z=Z, alpha=St_alpha
@@ -1350,7 +1440,7 @@ class PHOENIX(Spectrum):
 
 from functools import partial
 
-from scipy.stats import lognorm, norm, truncnorm
+from scipy.stats import lognorm, norm, truncnorm, uniform
 
 
 class distribution_sum:
@@ -1397,7 +1487,9 @@ class ActiveRegionEvolution:
         # self.latitude_distribution = truncnorm(a, b, loc=mu, scale=s)
 
         # from Perger+2020 https://arxiv.org/abs/2012.01862
-        self.latitude_distribution = distribution_sum(uniform(-35, -5), uniform(5, 35))
+        self.latitude_distribution = distribution_sum(
+            uniform(-35, 30), uniform(5, 30)
+        )
 
         # LONGITUDE ##
 
@@ -1448,7 +1540,7 @@ class ActiveRegionEvolution:
             AR.size = (
                 AR.get_size
             )  # partial(triangular, Amax=s, tmax=tmax, lifetime=lifetime)
-            spots.apend(AR)
+            spots.append(AR)
 
         return spots
 
@@ -1505,3 +1597,326 @@ def triangular(t, Amax, tmax, lifetime, factor=0.1, return_visible_window=False)
 
     pdf = m2 * f2 + m3 * f3
     return Amax * (b - a) * pdf / 2
+
+
+class CCFFromSpectra(CCF):
+    """Build instrument-style CCF profiles from SOAP spectrum objects.
+
+    Parameters
+    ----------
+    spectrum : Spectrum or (wave, flux)
+        A single spectrum or a grid of spectra. Spectrum grids use the SOAP
+        convention ``flux.shape == (n_wave, n_mu)`` and provide ``μ`` (or the
+        ``mu`` argument). A grid supplied as arrays may have shape
+        ``(n_mu, n_wave)`` or ``(n_wave, n_mu)``.
+    instrument : str or dict, optional
+        Instrument label or configuration. A configuration may contain
+        ``name``, ``resolution``, ``mask``, ``template``, ``rv_range``, and
+        ``rv_step``. A string is metadata only; this class does not bundle
+        external instrument masks.
+    mask : (wave, weight) or dict, optional
+        Weighted line mask, with wavelengths in the same wavelength medium
+        and units as the input spectrum. Dict form uses ``wave`` and
+        ``weight`` keys. Exactly one of ``mask`` and ``template`` is required.
+    template : Spectrum or (wave, flux), optional
+        Spectrum template to cross-correlate against. It should already use
+        the desired wavelength sampling and instrumental resolution.
+    rv_range : tuple, optional
+        ``(minimum, maximum, step)`` in km/s. The maximum is exclusive.
+    rv_step : float, optional
+        Velocity step in km/s when ``rv_range`` contains only its endpoints.
+    resolution : int, optional
+        Instrument resolving power to which input spectra should be
+        convolved before cross-correlation.
+    mu : array-like, optional
+        μ coordinate for an input spectrum grid that does not provide ``μ``.
+    normalize : bool, optional
+        Normalize each CCF to its continuum level, estimated from the upper
+        10% of the RV samples. The RV range should include continuum wings
+        outside the absorption trough. Defaults to True.
+
+    Notes
+    -----
+    Input spectra and templates are continuum-normalized before cross
+    correlation. Template CCFs correlate absorption-line depths and are
+    oriented as downward troughs, matching SOAP's CCF convention; the
+    weighted-mask routine already has this orientation. The optional
+    :mod:`iCCF` package is used only by
+    :meth:`indicators` to measure line-profile indicators from a CCF.
+    For μ grids, :meth:`at_mu` linearly interpolates the CCF profile at the
+    requested μ, with endpoint clamping matching :class:`Spec_mu` behavior.
+    The result is also a :class:`CCF`, so it can be supplied directly as a
+    quiet or active-region profile to :class:`SOAP.Simulation`; grid profiles
+    are then interpolated across the stellar disk.
+    """
+
+    def __init__(
+        self,
+        spectrum,
+        instrument=None,
+        mask=None,
+        template=None,
+        rv_range=(-20.0, 20.0),
+        rv_step=0.5,
+        resolution=None,
+        mu=None,
+        normalize=True,
+    ):
+        config = instrument if isinstance(instrument, dict) else {}
+        self.instrument = config.get("name") if config else instrument
+        mask = mask if mask is not None else config.get("mask")
+        template = template if template is not None else config.get("template")
+        resolution = resolution if resolution is not None else config.get("resolution")
+        rv_range = config.get("rv_range", rv_range)
+        rv_step = config.get("rv_step", rv_step)
+
+        if (mask is None) == (template is None):
+            raise ValueError("Provide exactly one of `mask` or `template`.")
+        if resolution is not None and (not np.isfinite(resolution) or resolution <= 0):
+            raise ValueError("resolution must be a positive resolving power.")
+
+        if len(rv_range) == 3:
+            rv_min, rv_max, rv_step = rv_range
+        elif len(rv_range) == 2:
+            rv_min, rv_max = rv_range
+        else:
+            raise ValueError("rv_range must be (min, max) or (min, max, step).")
+        if not np.isfinite(rv_step) or rv_step <= 0 or rv_max <= rv_min:
+            raise ValueError("Require rv_max > rv_min and a positive rv_step.")
+        self.rv_min = float(rv_min)
+        self.rv_max = float(rv_max)
+        self.rv_step = float(rv_step)
+        self.rv_grid = np.arange(float(rv_min), float(rv_max), float(rv_step))
+        if self.rv_grid.size < 3:
+            raise ValueError("The RV grid must contain at least three points.")
+        self.rv = self.rv_grid * kms
+        self.resolution = resolution
+        self.convolved = resolution is not None
+        self.normalize = bool(normalize)
+
+        wave, flux, mu_grid = self._read_spectrum(spectrum, mu)
+        self.wave = wave
+        self.mu = mu_grid
+        if resolution is not None:
+            flux = np.ascontiguousarray(
+                [ip_convolution(wave, profile, int(resolution))[1] for profile in flux],
+                dtype=np.float64,
+            )
+        flux = np.ascontiguousarray(
+            [self._normalize_spectrum_continuum(wave, profile) for profile in flux],
+            dtype=np.float64,
+        )
+
+        if mask is not None:
+            mask_wave, mask_weight = self._read_mask(mask)
+            self.ccfs = self._ccf_from_mask(
+                wave, flux, mask_wave, mask_weight
+            )
+        else:
+            template_wave, template_flux = self._read_template(template)
+            template_flux = self._normalize_spectrum_continuum(
+                template_wave, template_flux
+            )
+            self.ccfs = self._ccf_from_template(
+                wave, flux, template_wave, template_flux
+            )
+
+        ccf_input = self.ccfs if self.mu is not None else self.ccfs[0]
+        CCF.__init__(
+            self,
+            self.rv,
+            ccf_input,
+            normalize=self.normalize,
+            convolved=self.convolved,
+            mu=self.mu,
+        )
+        self.ccfs = (
+            self.intensity_grid
+            if self.intensity_grid is not None
+            else self.intensity[None, :]
+        )
+        self.ccf = self.intensity_grid if self.intensity_grid is not None else self.intensity
+
+    @staticmethod
+    def _read_spectrum(spectrum, mu):
+        if isinstance(spectrum, (tuple, list)) and len(spectrum) == 2:
+            wave, flux = spectrum
+        else:
+            if not hasattr(spectrum, "wave") or not hasattr(spectrum, "flux"):
+                raise TypeError("spectrum must expose `wave` and `flux` arrays.")
+            wave, flux = spectrum.wave, spectrum.flux
+            if mu is None:
+                mu = getattr(spectrum, "μ", getattr(spectrum, "mu", None))
+
+        wave = np.ascontiguousarray(np.asarray(wave, dtype=np.float64))
+        flux = np.asarray(flux, dtype=np.float64)
+        if wave.ndim != 1 or wave.size < 3:
+            raise ValueError("wavelength must be a 1D array with at least 3 points.")
+        if np.any(~np.isfinite(wave)) or np.any(np.diff(wave) <= 0):
+            raise ValueError("wavelength values must be finite and strictly increasing.")
+
+        if flux.ndim == 1:
+            flux = flux[None, :]
+            if mu is not None:
+                raise ValueError("mu coordinates were supplied for a single spectrum.")
+            mu_grid = None
+        elif flux.ndim == 2:
+            if mu is None:
+                raise ValueError("A 2D spectrum grid must provide μ coordinates.")
+            mu_grid = np.ascontiguousarray(np.asarray(mu, dtype=np.float64))
+            if mu_grid.ndim != 1 or mu_grid.size < 1:
+                raise ValueError("mu must be a one-dimensional coordinate array.")
+            if flux.shape[1] == wave.size and flux.shape[0] == mu_grid.size:
+                pass
+            elif flux.shape[0] == wave.size and flux.shape[1] == mu_grid.size:
+                flux = flux.T
+            else:
+                raise ValueError(
+                    "Grid flux shape must match wavelength and mu dimensions."
+                )
+            if np.any(~np.isfinite(mu_grid)) or np.any(np.diff(mu_grid) <= 0):
+                raise ValueError("mu values must be finite and strictly increasing.")
+        else:
+            raise ValueError("flux must be a 1D spectrum or a 2D spectrum grid.")
+
+        if np.any(~np.isfinite(flux)):
+            raise ValueError("Spectrum flux must contain only finite values.")
+        return wave, np.ascontiguousarray(flux), mu_grid
+
+    @staticmethod
+    def _read_mask(mask):
+        if isinstance(mask, dict):
+            try:
+                mask_wave, mask_weight = mask["wave"], mask["weight"]
+            except KeyError as exc:
+                raise ValueError("Mask dictionaries need `wave` and `weight` keys.") from exc
+        else:
+            try:
+                mask_wave, mask_weight = mask
+            except (TypeError, ValueError) as exc:
+                raise ValueError("mask must be a (wave, weight) pair or dict.") from exc
+
+        mask_wave = np.ascontiguousarray(np.asarray(mask_wave, dtype=np.float64))
+        mask_weight = np.ascontiguousarray(np.asarray(mask_weight, dtype=np.float64))
+        if mask_wave.ndim != 1 or mask_weight.shape != mask_wave.shape:
+            raise ValueError("Mask wavelengths and weights must be matching 1D arrays.")
+        if mask_wave.size < 1 or np.any(~np.isfinite(mask_wave)):
+            raise ValueError("Mask wavelengths must be finite and non-empty.")
+        if np.any(np.diff(mask_wave) <= 0):
+            raise ValueError("Mask wavelengths must be strictly increasing.")
+        if np.any(~np.isfinite(mask_weight)):
+            raise ValueError("Mask weights must be finite.")
+        return mask_wave, mask_weight
+
+    @staticmethod
+    def _read_template(template):
+        if isinstance(template, (tuple, list)) and len(template) == 2:
+            wave, flux = template
+        else:
+            if not hasattr(template, "wave") or not hasattr(template, "flux"):
+                raise TypeError("template must expose `wave` and `flux` arrays.")
+            wave, flux = template.wave, template.flux
+        wave = np.ascontiguousarray(np.asarray(wave, dtype=np.float64))
+        flux = np.ascontiguousarray(np.asarray(flux, dtype=np.float64))
+        if wave.ndim != 1 or flux.ndim != 1 or flux.shape != wave.shape:
+            raise ValueError("Template wavelength and flux must be matching 1D arrays.")
+        if wave.size < 3 or np.any(~np.isfinite(wave)) or np.any(np.diff(wave) <= 0):
+            raise ValueError("Template wavelengths must be finite and increasing.")
+        if np.any(~np.isfinite(flux)):
+            raise ValueError("Template flux must contain only finite values.")
+        return wave, flux
+
+    @staticmethod
+    def _normalize_spectrum_continuum(wave, flux):
+        """Divide a spectrum by a linear continuum fit to its top 1% samples."""
+        n_continuum = max(2, int(np.ceil(0.01 * flux.size)))
+        continuum_indices = np.argpartition(flux, -n_continuum)[-n_continuum:]
+        continuum_fit = np.polyfit(
+            wave[continuum_indices], flux[continuum_indices], deg=1
+        )
+        continuum = np.polyval(continuum_fit, wave)
+        if np.any(~np.isfinite(continuum)) or np.any(continuum <= 0):
+            raise ValueError("Could not fit a positive spectral continuum.")
+        return flux / continuum
+
+    def _ccf_from_mask(self, wave, flux_grid, mask_wave, mask_weight):
+        from .fast_starspot import calculate_ccf_with_mask
+
+        rv_m_s = np.array(
+            [self.rv_min * 1e3, self.rv_max * 1e3, self.rv_step * 1e3],
+            dtype=np.float64,
+        )
+        profiles = []
+        for flux in flux_grid:
+            rv_m_s_out, profile, _ = calculate_ccf_with_mask(
+                wave, flux, mask_wave, mask_weight, rv_m_s
+            )
+            if rv_m_s_out.size != self.rv_grid.size:
+                raise RuntimeError("Mask CCF velocity grid differs from requested grid.")
+            profiles.append(profile)
+        return np.ascontiguousarray(profiles, dtype=np.float64)
+
+    def _ccf_from_template(self, wave, flux_grid, template_wave, template_flux):
+        from .fast_starspot import calculate_ccf
+
+        template_line_depth = np.maximum(1.0 - template_flux, 0.0)
+        template_weight = np.sum(template_line_depth)
+        if not np.isfinite(template_weight) or template_weight <= 0:
+            raise ValueError("The template has no absorption lines to cross-correlate.")
+
+        rv_min = self.rv_min * 1e3
+        # calculate_ccf internally uses arange(rvmin, rvmax + rvstep, rvstep),
+        # so provide the last requested sample rather than the exclusive bound.
+        rv_max = self.rv_grid[-1] * 1e3
+        rv_step = self.rv_step * 1e3
+        profiles = []
+        for flux in flux_grid:
+            line_depth = np.maximum(1.0 - flux, 0.0)
+            rv_m_s_out, line_correlation = calculate_ccf(
+                wave,
+                line_depth,
+                template_wave,
+                template_line_depth,
+                rvmin=rv_min,
+                rvmax=rv_max,
+                rvstep=rv_step,
+            )
+            if rv_m_s_out.size != self.rv_grid.size:
+                raise RuntimeError("Template CCF velocity grid differs from requested grid.")
+            # Remove the line-overlap background measured in the outer RV
+            # wings, then divide by total template line weight. The resulting
+            # continuum is 1 and aligned absorption lines make a downward dip.
+            n_wing = max(1, int(np.ceil(0.1 * line_correlation.size)))
+            wing_correlation = np.concatenate(
+                (line_correlation[:n_wing], line_correlation[-n_wing:])
+            )
+            continuum = np.median(wing_correlation)
+            profiles.append(
+                1.0 - (line_correlation - continuum) / template_weight
+            )
+        return np.ascontiguousarray(profiles, dtype=np.float64)
+
+    def at_mu(self, mu=None):
+        """Return the CCF at ``mu`` as a SOAP :class:`CCF` object.
+
+        For a single input spectrum, omit ``mu``. For a μ grid, interpolation
+        is linear between adjacent CCFs and clamps outside the tabulated grid.
+        """
+        if self.mu is None:
+            if mu is not None:
+                raise ValueError("mu is only valid when the input is a spectrum grid.")
+            profile = self.ccfs[0]
+        else:
+            if mu is None or not np.isfinite(mu):
+                raise ValueError("Provide a finite mu value for a spectrum grid.")
+            profile = _blend_rows(
+                float(mu), self.mu, np.ascontiguousarray(self.ccfs)
+            )
+        return CCF(self.rv, profile, normalize=False, convolved=self.convolved)
+
+    def indicators(self, mu=None, **kwargs):
+        """Measure line-profile indicators with :class:`iCCF.Indicators`."""
+        from iCCF import Indicators
+
+        ccf = self.at_mu(mu)
+        return Indicators(self.rv_grid.copy(), ccf.intensity.copy(), **kwargs)

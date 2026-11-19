@@ -7,6 +7,8 @@ import platform
 
 from .classes import (
     CCF,
+    CCFGrid,
+    CCFFromSpectra,
     PHOENIX,
     Spec_mu,
     ActiveRegion,
@@ -20,6 +22,7 @@ from .classes import (
 )
 from .defaults import _default_psi as psi
 from .SOAP import Simulation
+from .fast_starspot import precompile_functions
 
 if __name__ == "__main__":
     os_name = platform.system()
@@ -30,8 +33,5 @@ if __name__ == "__main__":
         if multiprocessing.get_start_method(allow_none=True) != "spawn":
             multiprocessing.set_start_method("spawn")
 
-__all__ = ["Simulation", "ActiveRegion", "CCF", "Star","Planet", "Ring", "Spec_mu", "PHOENIX",
+__all__ = ["Simulation", "ActiveRegion", "CCF", "CCFGrid", "CCFFromSpectra", "Star","Planet", "Ring", "Spec_mu", "PHOENIX",
            "gaussianCCF", "solarCCF", "solarFTS", "solarIAGatlas"]
-
-from .fast_starspot import precompile_functions
-precompile_functions()

@@ -1,4 +1,3 @@
-from concurrent.futures import ProcessPoolExecutor
 import numba
 import numpy as np
 from numpy import cos, pi, sin
@@ -17,7 +16,7 @@ def planck_law(λ, T):
     Arguments
     ---------
     λ : float
-        Wavelength in Angstroms.
+        Wavelength in metres.
     T : float
         Temperature in Kelvin.
     Returns
@@ -32,15 +31,17 @@ def planck_law(λ, T):
 
 
 @numba.njit(cache=True, nopython=True)
-def itot_flux(u1: np.float64, u2: np.float64, grid: np.int32):
+def itot_flux(coeffs: np.ndarray, law: int32, grid: int32):
     """
     Calculate the flux in each cell of the grid and integrate over the entire
-    stellar disc.
+    stellar disc using the selected limb-darkening law.
 
     Arguments
     ---------
-    u1, u2 : float
-        Quadratic limb-darkening parameters
+    coeffs : np.ndarray
+        Coefficients for the selected limb-darkening law.
+    law : int
+        Limb-darkening law code, as accepted by :func:`ld`.
     grid : int
         Grid size
     """
@@ -56,7 +57,7 @@ def itot_flux(u1: np.float64, u2: np.float64, grid: np.int32):
             # projected radius on the sky smaller than 1,
             # which means that we are on the stellar disc
             if (y**2 + z**2) <=1:
-                _, limb = ld(y, z, u1, u2)
+                _, limb = ld(y, z, coeffs, law)
                 total+= limb # check this
 
     return total
@@ -71,7 +72,7 @@ def doppler_shift_wave(wave: np.ndarray, rv: float):
     wave : np.ndarray
         Wavelength array in Angstroms.
     rv : float
-        Radial velocity in km/s.
+        Radial velocity in m/s.
     Returns
     -------
     np.ndarray
@@ -91,7 +92,7 @@ def doppler_shift(wave: np.ndarray, flux: np.ndarray, rv: float):
     flux : np.ndarray
         Spectrum flux array.
     rv : float
-        Radial velocity in km/s.
+        Radial velocity in m/s.
     Returns
     -------
     np.ndarray
@@ -164,7 +165,7 @@ def vrot(v_eq, r_cos, y, z, alphaB, alphaC, i, cb1):
     Parameters
     ----------
     v_eq : float
-        Equatorial linear velocity [m/s]
+        Equatorial linear velocity [km/s]
     r_cos : float
         Projected distance from rotation axis (≈ R cos(latitude))
     y : float
@@ -186,10 +187,10 @@ def vrot(v_eq, r_cos, y, z, alphaB, alphaC, i, cb1):
         Line-of-sight rotational velocity at (y,z) [m/s]
     """
     # Approximate latitude using projection geometry
-    latitude = z * sin(i) + r_cos * cos(i)
+    sin_latitude = z * sin(i) + r_cos * cos(i)
 
     # Differential linear velocity profile
-    v = v_eq * (1 - alphaB * latitude**2 - alphaC * latitude**4)
+    v = v_eq * (1 - alphaB * sin_latitude**2 - alphaC * sin_latitude**4)
 
     # Projected velocity along line of sight
     delta = y * v * sin(i)
@@ -201,16 +202,12 @@ def vrot(v_eq, r_cos, y, z, alphaB, alphaC, i, cb1):
 
 @numba.njit(parallel=True, cache=True)
 def itot_spectrum_par(
-    v_eq: float64,
-    i: float64,
-    coeffs: numba.float64[:],
-    law: int,
-    alphaB: float64,
-    alphaC: float64,
-    cb1: float64,
-    grid: int32,
-    spec,
-) -> np.ndarray:
+    v_eq, i, coeffs, law,
+    alphaB, alphaC, cb1,
+    grid, spec,
+    chunk_size=16
+):
+
     """
     Calculate the spectrum in each cell of the grid and integrate over the entire
     stellar disc.
@@ -235,103 +232,132 @@ def itot_spectrum_par(
         Grid size (number of cells along one dimension).
     spec : Spectrum
         Spectrum object containing wavelength and flux data.
+    chunk_size : int, optional
+        Number of stellar grid rows processed simultaneously in each chunk.
+        A smaller value reduces the temporary memory required for the parallel
+        calculation, while a larger value generally improves computational
+        efficiency at the cost of increased memory usage. Default is 16.
     Returns
     -------
     np.ndarray
         Integrated spectrum over the entire stellar disc.
     """
-    i = i * np.pi / 180.0  # Convert degrees to radians
+
+    i = i * np.pi / 180.0
     delta_grid = 2.0 / grid
     wave_size = len(spec.wave)
-    y_positions = np.linspace(-1.0 + delta_grid / 2.0, 1.0 - delta_grid / 2.0, grid)
-    z_positions = np.linspace(-1.0 + delta_grid / 2.0, 1.0 - delta_grid / 2.0, grid)
 
-    # Each thread writes to its own copy
-    thread_spectra = np.zeros((grid, wave_size))
+    y_positions = np.linspace(
+        -1.0 + delta_grid / 2.0,
+        1.0 - delta_grid / 2.0,
+        grid
+    )
+    z_positions = y_positions.copy()
 
-    for iy in prange(grid):
-        y = y_positions[iy]
-        local_spectrum = np.zeros(wave_size)
-        for iz in range(grid):
-            z = z_positions[iz]
+    total_spectrum = np.zeros(wave_size)
 
-            if (y**2 + z**2) <= 1.0:
-                r_cos, limb = ld(y, z, coeffs,law)
-                delta = vrot(v_eq, r_cos, y, z, alphaB, alphaC, i, cb1)
-                shifted_spectrum = doppler_shift(
-                    spec.wave, spec.flux(r_cos), delta * 1e3
-                )
-                local_spectrum += shifted_spectrum * limb
+    for start in range(0, grid, chunk_size):
 
-        thread_spectra[iy, :] = local_spectrum
+        end = min(start + chunk_size, grid)
+        n_rows = end - start
 
-    # Reduce the result after the parallel loop
-    total_spectrum = np.sum(thread_spectra, axis=0)
+        # Much smaller than (grid, wave_size)
+        chunk_spectra = np.zeros((n_rows, wave_size))
+
+        for local_iy in numba.prange(n_rows):
+
+            iy = start + local_iy
+            y = y_positions[iy]
+
+            local_spectrum = np.zeros(wave_size)
+
+            for iz in range(grid):
+
+                z = z_positions[iz]
+
+                if y * y + z * z <= 1.0:
+
+                    r_cos, limb = ld(y, z, coeffs, law)
+
+                    delta = vrot(
+                        v_eq,
+                        r_cos,
+                        y,
+                        z,
+                        alphaB,
+                        alphaC,
+                        i,
+                        cb1
+                    )
+
+                    shifted_spectrum = doppler_shift(
+                        spec.wave,
+                        spec.flux(r_cos),
+                        delta * 1e3
+                    )
+
+                    local_spectrum += shifted_spectrum * limb
+
+            chunk_spectra[local_iy, :] = local_spectrum
+
+        # Reduce chunk immediately
+        for j in range(n_rows):
+            total_spectrum += chunk_spectra[j]
+
     return total_spectrum
 
-
 @numba.njit(nopython=True, cache=True)
-def linear_interpolator(x:np.ndarray, y: np.ndarray, new_x:np.ndarray) -> np.ndarray:
+def linear_interpolator(x, y, new_x):
     """
-    Cubic Hermite spline interpolator compatible with Numba.
-    
+    Linear interpolator compatible with Numba.
+
     Parameters:
-    - x (ndarray): The x-coordinates of the data points (sorted, unique).
+    - x (ndarray): The x-coordinates of the data points (sorted).
     - y (ndarray): The y-coordinates of the data points.
     - new_x (ndarray): The new x-coordinates for which to interpolate.
-    
+
     Returns:
     - ndarray: The interpolated values corresponding to new_x.
     """
-    n = len(x)
     interpolated_values = np.empty_like(new_x)
-    
-    # Compute finite differences (numerical derivatives)
-    slopes = np.empty(n - 1)
-    for i in range(n - 1):
-        slopes[i] = (y[i + 1] - y[i]) / (x[i + 1] - x[i])
-    
-    # Compute derivatives (Hermite conditions)
-    derivatives = np.empty(n)
-    derivatives[0] = slopes[0]  # Forward difference for the first point
-    derivatives[-1] = slopes[-1]  # Backward difference for the last point
-    for i in range(1, n - 1):
-        derivatives[i] = (slopes[i - 1] + slopes[i]) / 2.0  # Central difference
-    
-    i = 0  # Index for interval
+    i = 0
     for idx, new_x_val in enumerate(new_x):
-        # Clamp values outside the range
-        if new_x_val <= x[0]:
+        # Check if new_x_val is outside the range of x
+        if new_x_val < x[0]:
             interpolated_values[idx] = y[0]
-            continue
-        elif new_x_val >= x[-1]:
+        elif new_x_val > x[-1]:
             interpolated_values[idx] = y[-1]
-            continue
-        
-        # Find the interval [x_i, x_{i+1}]
-        while i < n - 2 and x[i + 1] < new_x_val:
-            i += 1
-        
-        # Hermite cubic interpolation
-        h = x[i + 1] - x[i]
-        t = (new_x_val - x[i]) / h
-        t2 = t * t
-        t3 = t2 * t
-        
-        h00 = 2 * t3 - 3 * t2 + 1  # Basis function 1
-        h10 = t3 - 2 * t2 + t      # Basis function 2
-        h01 = -2 * t3 + 3 * t2     # Basis function 3
-        h11 = t3 - t2              # Basis function 4
-        
-        interpolated_values[idx] = (
-            h00 * y[i] + h10 * h * derivatives[i] +
-            h01 * y[i + 1] + h11 * h * derivatives[i + 1]
-        )
-    
+        else:
+            while x[i + 1] < new_x_val:
+                i += 1
+            # Linear interpolation
+            slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i])
+            interpolated_values[idx] = y[i] + slope * (new_x_val - x[i])
+
     return interpolated_values
 
 
+@numba.njit(cache=True, nopython=True)
+def linear_interpolator_mu(x, profiles, mu_grid, mu, new_x):
+    """Interpolate a CCF grid in μ, then interpolate it on the RV grid."""
+    n_mu = mu_grid.size
+    if n_mu == 1 or mu <= mu_grid[0]:
+        return linear_interpolator(x, profiles[0], new_x)
+    if mu >= mu_grid[-1]:
+        return linear_interpolator(x, profiles[n_mu - 1], new_x)
 
+    lo = 0
+    hi = n_mu - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if mu_grid[mid] <= mu:
+            lo = mid
+        else:
+            hi = mid
+    weight = (mu - mu_grid[lo]) / (mu_grid[hi] - mu_grid[lo])
+    low_profile = linear_interpolator(x, profiles[lo], new_x)
+    high_profile = linear_interpolator(x, profiles[hi], new_x)
+    return (1.0 - weight) * low_profile + weight * high_profile
 # Calculate the CCF in each cell of the grid and integrate over the entire
 # stellar disc
 @numba.njit(cache=True, nopython=True)
@@ -346,6 +372,7 @@ def itot_rv(
     grid: int32,
     rv: np.ndarray,
     ccf: np.ndarray,
+    ccf_mu: np.ndarray,
     v_interval: float64,
     n_v: int32,
 ):
@@ -367,22 +394,23 @@ def itot_rv(
             # projected radius on the sky smaller than 1,
             # which means that we are on the stellar disc
             if (y**2 + z**2) <=1:
-                # r_cos = np.sqrt(1.0 - (y * y + z * z))
                 r_cos, limb = ld(y, z, coeffs,law)
                 delta = vrot(v_eq, r_cos, y, z, alphaB, alphaC, i, cb1)
-                f_star += linear_interpolator(rv, ccf, rv_vrot - delta) * limb
+                f_star += linear_interpolator_mu(
+                    rv, ccf, ccf_mu, r_cos, rv_vrot - delta
+                ) * limb
                 total += limb
 
     return f_star, total
 
 
-@numba.njit(cache=True, fastmath=True)
+@numba.njit(cache=True, fastmath=False)
 def ar_init(
     s: float, longitude: float, latitude: float, inclination: float, nrho: int
 ) -> np.ndarray:
     """
     Calculate the position of the active region, initialized at the disc center.
-    
+
     Args:
         s: active region radius
         longitude [degree]
@@ -390,7 +418,7 @@ def ar_init(
         inclination [degree] i=0  -> pole-on (North)
                              i=90 -> equator-on
         nrho : Active region circumference resolution
-    
+
     Returns:
         xyz : real position of the active region after applying rotations
     """
@@ -492,93 +520,71 @@ def ar_phase(xyz, inclination, phase):
     return xyz2
 
 
-@numba.njit(cache=True, nopython=True)
-def ar_area(xyz, nrho, grid):
-    """
-    Determine a smaller yz-area of the stellar disk where the active region is
-    The different cases are:
-    - the active region is completely visible (all x of the circumference >=0)
-    - the active region is completely invisible (all x of the circumference < 0)
-    - the active region is on the disk edge and partially visible only
-    """
-    grid_step = 2.0 / grid  # the stellar disc goes from -1 to 1, therefore 2
-    # initialize to 'opposite'-extreme values
-    miny = 1
-    minz = 1
-    maxy = -1
-    maxz = -1
-    # to count how many points of the circumference are visible and invisible
-    counton = 0
-    countoff = 0
-    # scan each point the circumference
-    
-    for j in range(nrho):
-        x = xyz[j, 0]
-        y = xyz[j, 1]
-        z = xyz[j, 2]
+@numba.njit(cache=True, fastmath=False)
+def ar_inverse_rotation_matrix(
+    longitude: float, latitude: float, inclination: float, phase: float
+) -> np.ndarray:
+    """Build the inverse-rotation matrix used to map surface points to AR frame."""
+    g2 = (-1.0 + phase) * (2.0 * np.pi)
+    i = inclination * np.pi / 180.0
+    b = latitude * np.pi / 180.0
+    g = -longitude * np.pi / 180.0
+    b2 = -(np.pi / 2.0 - i)
 
-        if x >= 0.0:
-            counton += 1
+    cg2, sg2 = np.cos(g2), np.sin(g2)
+    ci, si = np.cos(i), np.sin(i)
+    cb, sb = np.cos(b), np.sin(b)
+    cg, sg = np.cos(g), np.sin(g)
+    cb2, sb2 = np.cos(b2), np.sin(b2)
 
-            if y < miny:
-                miny = y
-            if y > maxy:
-                maxy = y
+    R00 = (1.0 - cg2) * ci * ci + cg2
+    R01 = sg2 * si
+    R02 = (1.0 - cg2) * ci * si
+    R10 = -sg2 * si
+    R11 = cg2
+    R12 = sg2 * ci
+    R20 = (1.0 - cg2) * si * ci
+    R21 = -sg2 * ci
+    R22 = (1.0 - cg2) * si * si + cg2
 
-            if z < minz:
-                minz = z
-            if z > maxz:
-                maxz = z
-        else:
-            countoff = 1
+    R2_00 = cb * cg * cb2 - sb2 * sb
+    R2_01 = -sg * cb
+    R2_02 = cb * cg * sb2 + sb * cb2
+    R2_10 = sg * cb2
+    R2_11 = cg
+    R2_12 = sg * sb2
+    R2_20 = -sb * cg * cb2 - cb * sb2
+    R2_21 = sb * sg
+    R2_22 = -sb * cg * sb2 + cb * cb2
 
-    # if there are both visible and invisible points
-    if counton > 0 and countoff > 0:
-        #  --> active region is on the edge
-        # in this situation there are cases where the yz-area define above is
-        # actually smaller than the real area of the active region on the
-        # stellar disk.
-        # The minima/maxima are over/under-estimated if the active region is on
-        # one of the axis (y or z). Because if on the y axis, the minimum
-        # (or maximum) won't be on the circumference of the active region.
-        # Same for z axis
-
-        # active region on the z-axis because one pois on the positive side
-        # of z, and the other on the negative side of z
-        if miny * maxy < 0:
-            if minz < 0:
-                minz = -1  # active region on the bottom-z axis (z<0)
-            else:
-                maxz = 1  # active region on the top-z axis (z>=0)
-
-        # active region on the y-axis because one pois on the positive side
-        # of y, and the other on the negative side of z
-        if minz * maxz < 0:
-            if miny < 0:
-                miny = -1  # active region on the left hand-y axis (y<0)
-            else:
-                maxy = 1  # active region on the right hand-y axis (y>=0)
-
-    if counton == 0:
-        visible = False
-    else:
-        visible = True
-
-    # find the indices of miny, minz,... on the grid
-    iminy = int(np.floor((1 + miny) / grid_step))
-    iminz = int(np.floor((1 + minz) / grid_step))
-
-    imaxy = int(np.ceil((1 + maxy) / grid_step))
-    imaxz = int(np.ceil((1 + maxz) / grid_step))
-
-    return visible, iminy, iminz, imaxy, imaxz
+    matrix = np.empty((3, 3))
+    matrix[0, 0] = R2_00 * R00 + R2_01 * R10 + R2_02 * R20
+    matrix[0, 1] = R2_00 * R01 + R2_01 * R11 + R2_02 * R21
+    matrix[0, 2] = R2_00 * R02 + R2_01 * R12 + R2_02 * R22
+    matrix[1, 0] = R2_10 * R00 + R2_11 * R10 + R2_12 * R20
+    matrix[1, 1] = R2_10 * R01 + R2_11 * R11 + R2_12 * R21
+    matrix[1, 2] = R2_10 * R02 + R2_11 * R12 + R2_12 * R22
+    matrix[2, 0] = R2_20 * R00 + R2_21 * R10 + R2_22 * R20
+    matrix[2, 1] = R2_20 * R01 + R2_21 * R11 + R2_22 * R21
+    matrix[2, 2] = R2_20 * R02 + R2_21 * R12 + R2_22 * R22
+    return matrix
 
 
-@numba.njit(cache=True, fastmath=True)  # Added fastmath for additional speed
+@numba.njit(cache=True, inline="always")
+def ar_inverse_rotation_x(xyz: np.ndarray, matrix: np.ndarray) -> float:
+    """Apply the precomputed inverse rotation and return its x coordinate."""
+    return (
+        matrix[0, 0] * xyz[0]
+        + matrix[0, 1] * xyz[1]
+        + matrix[0, 2] * xyz[2]
+    )
+
+
+@numba.njit(cache=True, fastmath=False)
 def ar_inverse_rotation(
     xyz: np.ndarray, longitude: float, latitude: float, inclination: float, phase: float
 ):
-    # Precompute angle conversions and trigonometric values once
+    # Convert the angles and compute the rotation terms.
     g2 = (-1.0 + phase) * (2.0 * np.pi)  # inverse phase
     i = inclination * np.pi / 180.0
     b = latitude * np.pi / 180.0
@@ -633,22 +639,22 @@ def ar_inverse_rotation(
     return xyz_out
 
 
-@numba.njit(cache=True, nopython=True, parallel=True, fastmath=True)
+@numba.njit(cache=True, nopython=True, parallel=True, fastmath=False)
 def ar_scan_rv(
     v_eq, i, coeffs, law, alphaB, alphaC, cb1,
-    grid, rv, ccf, ccf_ar, v_interval, n_v,
+    grid, rv, ccf, ccf_mu, ccf_ar, ccf_ar_mu, v_interval, n_v,
     s, lon, lat, phase, iminy, iminz, imaxy, imaxz,
     magn_feature_type, feature_coeffs, feature_law, Tstar, Tdiff, wlll, ar_grid,
     prot, Rp, P, t0, e, w, ip, a, lbda, fe, fi, theta, ir,
-    n_sub,           # <-- new parameter
+    n_sub_AR,
 ):
     xyzp = planet_position_at_date(phase * prot, P, t0, e, w, ip, a, lbda)
 
     i_rad = i * pi / 180.0
     delta_grid      = 2.0 / grid
     delta_grid_half = delta_grid * 0.5
-    delta_sub       = delta_grid / n_sub       # sub-cell step
-    inv_nsub2       = 1.0 / (n_sub * n_sub)
+    delta_sub       = delta_grid / n_sub_AR   # sub-cell step
+    inv_nsub2       = 1.0 / (n_sub_AR * n_sub_AR)
 
     wlll        = wlll * 1e-10
     planck_star = planck_law(wlll, Tstar)
@@ -659,6 +665,7 @@ def ar_scan_rv(
     fe2_Rp2  = fe * fe * Rp2
     fi2_Rp2  = fi * fi * Rp2
     s2       = s * s
+    inverse_rotation = ar_inverse_rotation_matrix(lon, lat, i, phase)
 
     rv_vrot = np.linspace(-v_interval, v_interval, n_v)
 
@@ -675,7 +682,6 @@ def ar_scan_rv(
 
     for iy in prange(iminy, imaxy):
         local_xyza  = np.empty(3)
-        local_xyzi  = np.empty(3)
         rv_shifted  = np.empty(n_v)
         row = iy - iminy
         y_cell = -1.0 + iy * delta_grid         # coarse cell corner (not center)
@@ -692,11 +698,11 @@ def ar_scan_rv(
             sub_flux      = np.zeros(n_v)
             sub_tot       = np.zeros(n_v)
 
-            for isy in range(n_sub):
+            for isy in range(n_sub_AR):
                 y  = y_cell + (isy + 0.5) * delta_sub
                 y2 = y * y
 
-                for isz in range(n_sub):
+                for isz in range(n_sub_AR):
                     z  = z_cell + (isz + 0.5) * delta_sub
                     z2 = z * z
 
@@ -729,9 +735,9 @@ def ar_scan_rv(
                         local_xyza[0] = r_cos
                         local_xyza[1] = y
                         local_xyza[2] = z
-                        local_xyzi = ar_inverse_rotation(local_xyza, lon, lat, i, phase)
+                        x_inverse = ar_inverse_rotation_x(local_xyza, inverse_rotation)
 
-                        if local_xyzi[0] * local_xyzi[0] >= 1.0 - s2:
+                        if x_inverse * x_inverse >= 1.0 - s2:
                             sub_count += 1
                             _, limb_feature = ld(y, z, feature_coeffs, feature_law)
 
@@ -746,11 +752,15 @@ def ar_scan_rv(
 
                             for k in range(n_v):
                                 rv_shifted[k] = rv_vrot[k] - delta_quiet
-                            shifted_quiet = linear_interpolator(rv, ccf, rv_shifted)
+                            shifted_quiet = linear_interpolator_mu(
+                                rv, ccf, ccf_mu, r_cos, rv_shifted
+                            )
 
                             for k in range(n_v):
                                 rv_shifted[k] = rv_vrot[k] - delta_ar
-                            shifted_ar = linear_interpolator(rv, ccf_ar, rv_shifted)
+                            shifted_ar = linear_interpolator_mu(
+                                rv, ccf_ar, ccf_ar_mu, r_cos, rv_shifted
+                            )
 
                             for k in range(n_v):
                                 sq_k = shifted_quiet[k]
@@ -801,18 +811,17 @@ def ar_scan_flux(
     Tstar, Tdiff, wlll, ar_grid,
     prot, Rp, P, t0, e, w, ip, a, lbda,
     fe, fi, theta, ir,
-    n_sub,           # <-- new parameter
+    n_sub_AR,
 ):
     xyzp = planet_position_at_date(phase * prot, P, t0, e, w, ip, a, lbda)
     wlll = wlll * 1e-10
     delta_grid = 2.0 / grid
-    delta_sub  = delta_grid / n_sub
-    inv_nsub2  = 1.0 / (n_sub * n_sub)
+    delta_sub  = delta_grid / n_sub_AR
+    inv_nsub2  = 1.0 / (n_sub_AR * n_sub_AR)
 
     planck_star = planck_law(wlll, Tstar)
 
-    xyza = np.empty(3)      # still used, but overwritten per sub-point
-    xyzi = np.empty(3)
+    xyza = np.empty(3)
 
     sum_ar = 0.0
 
@@ -822,6 +831,7 @@ def ar_scan_flux(
     fe2_Rp2  = pow(fe, 2) * Rp2
     fi2_Rp2  = pow(fi, 2) * Rp2
     s2       = s * s
+    inverse_rotation = ar_inverse_rotation_matrix(lon, lat, i, phase)
 
     for iy in range(iminy, imaxy):
         y_cell = -1.0 + iy * delta_grid        # coarse cell corner
@@ -835,11 +845,11 @@ def ar_scan_flux(
             sub_sum   = 0.0
             sub_count = 0
 
-            for isy in range(n_sub):
+            for isy in range(n_sub_AR):
                 y = y_cell + (isy + 0.5) * delta_sub
                 xyza[1] = y
 
-                for isz in range(n_sub):
+                for isz in range(n_sub_AR):
                     z = z_cell + (isz + 0.5) * delta_sub
 
                     if z * z + y * y >= 1.0:
@@ -874,9 +884,9 @@ def ar_scan_flux(
                         or (aringout > 1.0 and a_loc >= Rp2)
                         or (xyzp[0] < 0.0)
                     ):
-                        xyzi = ar_inverse_rotation(xyza, lon, lat, i, phase)
+                        x_inverse = ar_inverse_rotation_x(xyza, inverse_rotation)
 
-                        if xyzi[0] * xyzi[0] >= 1.0 - s2:
+                        if x_inverse * x_inverse >= 1.0 - s2:
                             sub_count += 1
                             _, limb_feature = ld(y, z, feature_coeffs, feature_law)
 
@@ -897,7 +907,7 @@ def ar_scan_flux(
     return sum_ar
 
 
-@numba.njit(cache=True, nopython=True)
+@numba.njit(cache=True, nopython=True, parallel=True)
 def ar_scan_spectrum(
     v_eq, i, coeffs, law, alphaB, alphaC, cb1,
     grid, pixel, pixel_ar,
@@ -906,25 +916,26 @@ def ar_scan_spectrum(
     Tstar, Tdiff, wlll, ar_grid,
     prot, Rp, P, t0, e, w, ip, a, lbda,
     fe, fi, theta, ir,
-    n_sub,              # <-- new parameter
+    n_sub_AR,
 ):
     xyzp = planet_position_at_date(phase * prot, P, t0, e, w, ip, a, lbda)
 
     i_rad = i * pi / 180.0
     delta_grid = 2.0 / grid
-    delta_sub  = delta_grid / n_sub
-    inv_nsub2  = 1.0 / (n_sub * n_sub)
+    delta_sub  = delta_grid / n_sub_AR
+    inv_nsub2  = 1.0 / (n_sub_AR * n_sub_AR)
 
     wlll        = wlll * 1e-10
     planck_star = planck_law(wlll, Tstar)
 
-    xyza = np.empty(3)
-    xyzi = np.empty(3)
-
     nw = len(pixel.wave)
-    f_ar_bconv = np.zeros(nw)
-    f_ar_flux  = np.zeros(nw)
-    f_ar_tot   = np.zeros(nw)
+    n_rows = imaxy - iminy
+
+    # Each parallel row writes to its own spectral accumulators. Reduce these
+    # partial spectra after the parallel loop to avoid shared-write races.
+    all_bconv = np.zeros((n_rows, nw))
+    all_flux = np.zeros((n_rows, nw))
+    all_tot = np.zeros((n_rows, nw))
 
     costheta = cos(theta);  sintheta = sin(theta)
     cosir2   = pow(cos(ir), 2)
@@ -932,6 +943,7 @@ def ar_scan_spectrum(
     fe2_Rp2  = pow(fe, 2) * Rp2
     fi2_Rp2  = pow(fi, 2) * Rp2
     s2       = s * s
+    inverse_rotation = ar_inverse_rotation_matrix(lon, lat, i, phase)
 
     # Hoist spot intensity precomputation (same as ar_scan_flux)
     if magn_feature_type == 0:
@@ -939,6 +951,8 @@ def ar_scan_spectrum(
         intensity_spot   = planck_law(wlll, T_spot) / planck_star
 
     for iy in prange(iminy, imaxy):
+        row = iy - iminy
+        local_xyza = np.empty(3)
         y_cell = -1.0 + iy * delta_grid        # coarse cell corner
 
         for iz in range(iminz, imaxz):
@@ -952,11 +966,11 @@ def ar_scan_spectrum(
             sub_tot   = np.zeros(nw)
             sub_count = 0
 
-            for isy in range(n_sub):
+            for isy in range(n_sub_AR):
                 y = y_cell + (isy + 0.5) * delta_sub
                 y2 = y * y
 
-                for isz in range(n_sub):
+                for isz in range(n_sub_AR):
                     z = z_cell + (isz + 0.5) * delta_sub
                     z2 = z * z
 
@@ -989,12 +1003,14 @@ def ar_scan_spectrum(
                         or (aringout > 1.0 and a_loc >= Rp2)
                         or (xyzp[0] < 0.0)
                     ):
-                        xyza[0] = r_cos
-                        xyza[1] = y
-                        xyza[2] = z
-                        xyzi = ar_inverse_rotation(xyza, lon, lat, i, phase)
+                        local_xyza[0] = r_cos
+                        local_xyza[1] = y
+                        local_xyza[2] = z
+                        x_inverse = ar_inverse_rotation_x(
+                            local_xyza, inverse_rotation
+                        )
 
-                        if xyzi[0] * xyzi[0] >= 1.0 - s2:
+                        if x_inverse * x_inverse >= 1.0 - s2:
                             sub_count += 1
                             _, limb_feature = ld(y, z, feature_coeffs, feature_law)
 
@@ -1019,14 +1035,25 @@ def ar_scan_spectrum(
             # Accumulate weighted cell contribution
             if sub_count > 0:
                 ar_grid[iy, iz] = True
-                f_ar_flux  += sub_flux  * inv_nsub2
-                f_ar_bconv += sub_bconv * inv_nsub2
-                f_ar_tot   += sub_tot   * inv_nsub2
+                for k in range(nw):
+                    all_flux[row, k] += sub_flux[k] * inv_nsub2
+                    all_bconv[row, k] += sub_bconv[k] * inv_nsub2
+                    all_tot[row, k] += sub_tot[k] * inv_nsub2
+
+    # Sequential reduction across rows.
+    f_ar_bconv = np.zeros(nw)
+    f_ar_flux = np.zeros(nw)
+    f_ar_tot = np.zeros(nw)
+
+    for row in range(n_rows):
+        for k in range(nw):
+            f_ar_bconv[k] += all_bconv[row, k]
+            f_ar_flux[k] += all_flux[row, k]
+            f_ar_tot[k] += all_tot[row, k]
 
     return f_ar_bconv, f_ar_flux, f_ar_tot
 
 
-# @numba.jit()
 def active_region_contributions(
     psi,
     star,
@@ -1040,7 +1067,7 @@ def active_region_contributions(
     ring,
     ccf=True,
     skip_rv=False,
-    n_sub=1
+    n_sub_AR=1
 ):
     npsi: int = len(psi)
     flux_ar = np.zeros(npsi)
@@ -1049,18 +1076,17 @@ def active_region_contributions(
         pixel_bconv = np.zeros((npsi, pixel.n_v))
         pixel_flux = np.zeros((npsi, pixel.n_v))
         pixel_tot = np.zeros((npsi, pixel.n_v))
-        pix_x, pix_y = pixel.rv, pixel.intensity
-        ar_intensity = pixel_ar.intensity
+        pix_x = pixel.rv
+        pix_y, pix_mu = pixel.profiles_by_mu
+        ar_intensity, ar_mu = pixel_ar.profiles_by_mu
     else:
         pixel_bconv = np.zeros((npsi, pixel.n))
         pixel_flux = np.zeros((npsi, pixel.n))
         pixel_tot = np.zeros((npsi, pixel.n))
 
 
-    # from tqdm import tqdm
     for j in range(npsi):
-        # pixels in the grid where there are active regions at this phase, to
-        # deal with overlaping active regions
+        # Track cells already covered by an active region at this phase.
         ar_grid_flux = np.zeros((grid, grid), dtype=bool)
         ar_grid_rv = np.zeros((grid, grid), dtype=bool)
 
@@ -1115,7 +1141,7 @@ def active_region_contributions(
                     ring.fi,
                     ring.theta,
                     ring.ir,
-                    n_sub
+                    n_sub_AR
                 )
                 flux_ar[j] += S
 
@@ -1135,7 +1161,9 @@ def active_region_contributions(
                         grid,
                         pix_x,
                         pix_y,
+                        pix_mu,
                         ar_intensity,
+                        ar_mu,
                         pixel.v_interval,
                         pixel.n_v,
                         ar.size,
@@ -1166,7 +1194,7 @@ def active_region_contributions(
                         ring.fi,
                         ring.theta,
                         ring.ir,
-                        n_sub
+                        n_sub_AR
                     )
                 else:
                     bconv, flux, tot = ar_scan_spectrum(
@@ -1208,15 +1236,12 @@ def active_region_contributions(
                         ring.fi,
                         ring.theta,
                         ring.ir,
-                        n_sub
+                        n_sub_AR
                     )
 
                 pixel_bconv[j] += bconv
                 pixel_flux[j] += flux
                 pixel_tot[j] += tot
-    # plt.close()
-    # plt.plot(pixel_tot)
-    # plt.show()
     if skip_rv:
         return flux_ar, 0.0, 0.0, 0.0
     else:
@@ -1244,6 +1269,12 @@ def clip_ccfs(ccf, _flux, _bconv, _tot, _quiet):
 
 
 def convolve_ccfs(ccf, resolution, ccf_quiet, _flux, _bconv, _tot):
+    # The input profiles already have the requested instrumental resolution,
+    # so preserve them directly. Returning newly allocated but uninitialized
+    # arrays here corrupts RV measurements whenever convolution is skipped.
+    if resolution == 0 or ccf.convolved:
+        return ccf_quiet, _flux, _bconv, _tot
+
     flux = np.empty_like(_flux)
     bconv = np.empty_like(_bconv)
     tot = np.empty_like(_tot)
@@ -1251,11 +1282,8 @@ def convolve_ccfs(ccf, resolution, ccf_quiet, _flux, _bconv, _tot):
     # resolution, given by the "inst_reso" attribute
     # this is only done if the CCF is not already convolved
     if resolution != 0 and not ccf.convolved:
-        # t1 = time.time()
-
         # resolution R = lambda / Delta(lambda)
         # R = c/Delta_v -> Delta_v = c/R
-        resolution = resolution
         # instrument profile
         ip_FWHM = c / resolution / 1000.0  # (to km/s)
         ip_sigma = ip_FWHM / (2 * np.sqrt(2 * np.log(2)))
@@ -1280,7 +1308,6 @@ def convolve_ccfs(ccf, resolution, ccf_quiet, _flux, _bconv, _tot):
             _tot_tmp = signal.convolve(-_tot[i] + 1, **args)
             tot[i] = 1 - _tot_tmp * (1 - min(_tot[i])) / max(_tot_tmp)
 
-        # print('finished convolutions, took %f sec' % (time.time() - t1))
     return ccf_quiet, flux, bconv, tot
 
 
@@ -1294,15 +1321,17 @@ def calculate_ccf(
     rvmax=20e3,
     rvstep=0.5e3,
 ):
-    left_edge = doppler_shift_wave(wave1[0], rvmax) - wave1[0]
-    right_edge = doppler_shift_wave(wave1[-1], rvmax) - wave1[-1]
-    mask = (wave1 > wave1[0] + left_edge) & (wave1 < wave1[-1] - right_edge)
+    dv = abs(rvmax) / c
+
+    mask = (
+        (wave1 > wave1[0] * (1.0 + dv))
+        & (wave1 < wave1[-1] * (1.0 - dv))
+    )
     rv = np.arange(rvmin, rvmax + rvstep, rvstep)
     ccf = np.zeros_like(rv)
     for i, v in enumerate(rv):
         shifted = doppler_shift(wave1[mask], flux1[mask], v)
 
-        # shifted_interp = np.interp(wave2, wave1[mask], shifted)
         shifted_interp = linear_interpolator(wave1[mask], shifted, wave2)
         ccf[i] = (shifted_interp * flux2).sum()
     return rv, ccf
@@ -1323,7 +1352,7 @@ def calculate_ccf_with_mask(wave, flux, wave_mask, contrast_mask, rv):
 
 
 ###############################################################################
-# planet functions
+# geometry and planet functions
 
 
 @numba.njit(cache=True)
@@ -1471,100 +1500,17 @@ def planet_area(xyz, grid, Rp, fe):
     return visible, iminy, iminz, imaxy, imaxz
 
 
-# ---------------------------------------------------------------------------------------------
-# @numba.njit(cache=True, nopython=True)
-# def planet_scan_rv(
-#     v: float64,
-#     i: float64,
-#     limba1: float64,
-#     limba2: float64,
-#     grid: int,
-#     rv: np.ndarray,
-#     ccf: np.ndarray,
-#     v_interval: float64,
-#     n_v: int,
-#     N: int,
-#     iminy: int,
-#     iminz: int,
-#     imaxy: int,
-#     imaxz: int,
-#     dp1: float64,
-#     dp2: float64,
-#     Rp: float64,
-#     fe: float64,
-#     fi: float64,
-#     theta: float64,
-#     ir: float64,
-#     calc_rv: int,
-#     alphaB: float64,
-#     alphaC: float64,
-#     cb1: float64,
-# ) -> np.ndarray:
-#     # Initialize parameters
-#     delta_grid = 2.0 / grid
-#     delta_v = 2.0 * v_interval / n_v
-#     f_planet = np.zeros(n_v + 1)
-#     ccf_shifted = np.zeros(N)
-#     sum_planet = 0.0
-
-#     # Precompute constants
-#     costheta = cos(theta)
-#     sintheta = sin(theta)
-#     cosir2 = cos(ir) ** 2
-#     Rp2 = Rp**2
-#     fe2_Rp2 = fe**2 * Rp2
-#     fi2_Rp2 = fi**2 * Rp2
-#     rv_vrot = np.linspace(-v_interval, v_interval, n_v)
-
-#     # Iterate over the grid
-#     for iy in range(iminy, imaxy):
-#         y = -1.0 + iy * delta_grid+delta_grid/2
-#         y2 = y**2
-
-#         for iz in range(iminz, imaxz):
-#             z = -1.0 + iz * delta_grid+delta_grid/2
-#             z2 = z**2
-
-#             xdp1 = y - dp1
-#             xdp2 = z - dp2
-
-#             costheta_xdp1 = costheta * xdp1
-#             costheta_xdp2 = costheta * xdp2
-#             sintheta_xdp1 = sintheta * xdp1
-#             sintheta_xdp2 = sintheta * xdp2
-
-#             term1 = (costheta_xdp1 + sintheta_xdp2) ** 2 / fi2_Rp2
-#             term2 = (sintheta_xdp1 - costheta_xdp2) ** 2 / (cosir2 * fi2_Rp2)
-#             term3 = (costheta_xdp1 + sintheta_xdp2) ** 2 / fe2_Rp2
-#             term4 = (sintheta_xdp1 - costheta_xdp2) ** 2 / (cosir2 * fe2_Rp2)
-
-#             if (
-#                 (term1 + term2 > 1.0 and term3 + term4 <= 1.0)
-#                 or (xdp1**2 + xdp2**2 <= Rp2)
-#             ) and (y2 + z2 <= 1.0):
-#                 r_cos, limb = ld(y, z, limba1, limba2)
-#                 sum_planet += limb
-
-#                 if calc_rv == 1:
-#                     latitude = z * sin(i) + r_cos * cos(i)
-#                     delta = vrot(v, r_cos, y, z, alphaB, alphaC, i, cb1)
-#                     f_planet += linear_interpolator(rv, ccf, rv_vrot - delta) * limb
-
-#     # Set the final value
-#     f_planet[-1] = sum_planet
-
-#     return f_planet
 @numba.njit(cache=True, nopython=True)
 def planet_scan_rv(
-    v, i, limba1, limba2, grid, rv, ccf, v_interval,
+    v, i, limba1, limba2, grid, rv, ccf, ccf_mu, v_interval,
     n_v, N, iminy, iminz, imaxy, imaxz,
     dp1, dp2, Rp, fe, fi, theta, ir, calc_rv,
     alphaB, alphaC, cb1,
-    n_sub: int = 1,          # <-- new parameter
+    n_sub_Planet: int = 1,
 ) -> np.ndarray:
 
     delta_grid = 2.0 / grid
-    delta_sub  = delta_grid / n_sub      # sub-cell step
+    delta_sub  = delta_grid / n_sub_Planet  # sub-cell step
     delta_v    = 2.0 * v_interval / n_v
 
     f_planet = np.zeros(n_v + 1)
@@ -1577,7 +1523,7 @@ def planet_scan_rv(
     fe2_Rp2  = fe ** 2 * Rp2
     fi2_Rp2  = fi ** 2 * Rp2
     rv_vrot  = np.linspace(-v_interval, v_interval, n_v)
-    inv_nsub2 = 1.0 / (n_sub * n_sub)
+    inv_nsub2 = 1.0 / (n_sub_Planet * n_sub_Planet)
 
     for iy in range(iminy, imaxy):
         y_cell = -1.0 + iy * delta_grid          # coarse cell corner
@@ -1588,11 +1534,11 @@ def planet_scan_rv(
             sub_limb = 0.0
             sub_f    = np.zeros(n_v + 1)
 
-            for isy in range(n_sub):
+            for isy in range(n_sub_Planet):
                 y  = y_cell + (isy + 0.5) * delta_sub
                 y2 = y * y
 
-                for isz in range(n_sub):
+                for isz in range(n_sub_Planet):
                     z  = z_cell + (isz + 0.5) * delta_sub
                     z2 = z * z
 
@@ -1618,7 +1564,9 @@ def planet_scan_rv(
 
                         if calc_rv == 1:
                             delta  = vrot(v, r_cos, y, z, alphaB, alphaC, i, cb1)
-                            sub_f[:-1] += linear_interpolator(rv, ccf, rv_vrot - delta) * limb
+                            sub_f[:-1] += linear_interpolator_mu(
+                                rv, ccf, ccf_mu, r_cos, rv_vrot - delta
+                            ) * limb
 
             # Accumulate cell's averaged contribution
             if sub_limb > 0.0:
@@ -1628,100 +1576,7 @@ def planet_scan_rv(
     f_planet[-1] = sum_planet
     return f_planet
 
-# @numba.njit(cache=True, nopython=True)
-# def planet_scan_spectrum(
-#     v: float64,
-#     i: float64,
-#     coeffs: numba.float64[:],
-#     law: int,
-#     grid: int,
-#     wave: np.ndarray,
-#     pixel,
-#     n_v: int,
-#     N: int,
-#     iminy: int,
-#     iminz: int,
-#     imaxy: int,
-#     imaxz: int,
-#     dp1: float64,
-#     dp2: float64,
-#     Rp: float64,
-#     fe: float64,
-#     fi: float64,
-#     theta: float64,
-#     ir: float64,
-#     calc_rv: int,
-#     alphaB: float64,
-#     alphaC: float64,
-#     cb1: float64,
-# ) -> np.ndarray:
-#     # Scan of the yz-area where the planet is.
-#     # For each grid-point_t (y,z) we need to check whether it belongs to the planet
-#     # or not.
-
-#     delta_grid = 2.0 / grid
-
-#     f_planet = np.zeros(len(wave) + 1)
-
-#     sum_planet = 0
-
-#     # Constant quantities (assuming that the rv array has a constant step)
-#     diff_CCF_non_v_and_v = int((n_v - N) / 2)
-
-#     costheta = cos(theta)
-#     sintheta = sin(theta)
-#     cosir2 = pow(cos(ir), 2)
-#     Rp2 = pow(Rp, 2)
-#     fe2_Rp2 = pow(fe, 2) * Rp2
-#     fi2_Rp2 = pow(fi, 2) * Rp2
-
-#     # Scan of each cell on the grid
-#     for iy in prange(iminy, imaxy):
-#         y = -1.0 + iy * delta_grid+ delta_grid/2 # y between -1 et 1
-#         y2 = pow(y, 2)
-#         for iz in range(iminz, imaxz):
-#             z = -1.0 + iz * delta_grid+ delta_grid/2  # z between -1 et 1
-#             z2 = pow(z, 2)
-
-#             xdp1 = y - dp1
-#             xdp2 = z - dp2
-
-#             costheta_xdp1 = costheta * xdp1
-#             costheta_xdp2 = costheta * xdp2
-#             sintheta_xdp1 = sintheta * xdp1
-#             sintheta_xdp2 = sintheta * xdp2
-
-#             if (
-#                 (
-#                     (
-#                         (costheta_xdp1 + sintheta_xdp2) ** 2.0 / (fi2_Rp2)
-#                         + (sintheta_xdp1 - costheta_xdp2) ** 2.0 / (cosir2 * fi2_Rp2)
-#                     )
-#                     > 1
-#                     and (
-#                         (
-#                             (costheta_xdp1 + sintheta_xdp2) ** 2.0 / (fe2_Rp2)
-#                             + (sintheta_xdp1 - costheta_xdp2) ** 2.0
-#                             / (cosir2 * fe2_Rp2)
-#                         )
-#                         <= 1
-#                     )
-#                 )
-#                 or (xdp1**2.0 + xdp2**2.0) <= Rp2
-#             ) and (y**2.0 + z**2.0) <= 1:
-#                 r_cos, limb = ld(y, z,coeffs,law)
-#                 sum_planet += limb
-
-#                 if calc_rv == 1:
-
-#                     latitude = z * sin(i) + r_cos * cos(i)
-#                     delta = vrot(v, r_cos, y, z, alphaB, alphaC, i, cb1)
-#                     shifted_quiet = doppler_shift(
-#                             pixel.wave, pixel.flux(r_cos), delta* 1e3)
-#                     f_planet += shifted_quiet * limb
-#     f_planet[-1] = sum_planet
-#     return f_planet
-@numba.njit(cache=True, nopython=True)
+@numba.njit(cache=True, nopython=True, parallel=True)
 def planet_scan_spectrum(
     v: float64,
     i: float64,
@@ -1747,16 +1602,16 @@ def planet_scan_spectrum(
     alphaB: float64,
     alphaC: float64,
     cb1: float64,
-    n_sub: int = 1
+    n_sub_Planet: int = 1
 ) -> np.ndarray:
     # Scan of the yz-area where the planet is.
-    # For each grid-point_t (y,z) we need to check whether it belongs to the planet
-    # or not.
+    # Check whether each point in the yz-area belongs to the planet.
     delta_grid = 2.0 / grid
-    delta_sub = delta_grid / n_sub          # sub-cell size
+    delta_sub = delta_grid / n_sub_Planet   # sub-cell size
 
-    f_planet = np.zeros(len(wave) + 1)
-    sum_planet = 0.0
+    n_wave = len(wave)
+    n_rows = imaxy - iminy
+    row_planet = np.zeros((n_rows, n_wave + 1))
 
     diff_CCF_non_v_and_v = int((n_v - N) / 2)
     costheta = cos(theta)
@@ -1767,6 +1622,9 @@ def planet_scan_spectrum(
     fi2_Rp2 = pow(fi, 2) * Rp2
 
     for iy in prange(iminy, imaxy):
+        row = iy - iminy
+        row_sum_planet = 0.0
+        row_flux_planet = np.zeros(n_wave)
         y_cell = -1.0 + iy * delta_grid     # cell bottom-left corner
         for iz in range(iminz, imaxz):
             z_cell = -1.0 + iz * delta_grid
@@ -1775,10 +1633,10 @@ def planet_scan_spectrum(
             sub_limb  = 0.0
             sub_f     = np.zeros(len(wave) + 1)
 
-            for isy in range(n_sub):
+            for isy in range(n_sub_Planet):
                 y = y_cell + (isy + 0.5) * delta_sub   # sub-cell center
                 y2 = y * y
-                for isz in range(n_sub):
+                for isz in range(n_sub_Planet):
                     z = z_cell + (isz + 0.5) * delta_sub
                     z2 = z * z
 
@@ -1809,85 +1667,299 @@ def planet_scan_spectrum(
                             delta = vrot(v, r_cos, y, z, alphaB, alphaC, i, cb1)
                             shifted_quiet = doppler_shift(
                                 pixel.wave, pixel.flux(r_cos), delta * 1e3)
-                            sub_f[:-1] += shifted_quiet * limb
+                            sub_f[:n_wave] += shifted_quiet * limb
 
             # Average over sub-cells to get cell contribution
             if sub_count > 0:
-                weight = 1.0 / (n_sub * n_sub)
-                sum_planet += sub_limb * weight
-                f_planet   += sub_f    * weight
+                weight = 1.0 / (n_sub_Planet * n_sub_Planet)
+                row_sum_planet += sub_limb * weight
+                row_flux_planet += sub_f[:n_wave] * weight
 
-    f_planet[-1] = sum_planet
+        row_planet[row, :n_wave] = row_flux_planet
+        row_planet[row, n_wave] = row_sum_planet
+
+    f_planet = np.zeros(n_wave + 1)
+    for row in range(n_rows):
+        f_planet += row_planet[row]
+
     return f_planet
 
-# ----------------------------------------------------------------------------------------------------------------
+def planet_scan_ndate(
+    v,
+    i,
+    date,
+    ndate,
+    limba1,
+    limba2,
+    grid,
+    vrad_ccf,
+    pixel,
+    v_interval,
+    n_v,
+    n,
+    Pp,
+    t0,
+    e,
+    w,
+    ip,
+    a,
+    lbda,
+    Rp,
+    fe,
+    fi,
+    theta,
+    ir,
+    calc_rv,
+    pixel_type,
+    alphaB,
+    alphaC,
+    cb1,
+    n_sub_Planet=1,
+    pixel_mu=None,
+):
+    xyz2 = np.zeros((ndate, 3))
+    flux_planet = np.zeros((ndate, n_v + 1))
+    ir = ir * pi / 180.0
+    i = i * pi / 180.0
+    theta = theta * pi / 180.0
 
+    if pixel_type == "ccf":
+        if pixel.ndim == 1:
+            ccf_profiles = pixel[None, :]
+            ccf_mu = np.array([0.5], dtype=np.float64)
+        else:
+            ccf_profiles = pixel
+            if pixel_mu is None or len(pixel_mu) != pixel.shape[0]:
+                raise ValueError("A CCF grid requires one mu coordinate per profile.")
+            ccf_mu = pixel_mu
 
-#@numba.njit(cache=True)
-def planet_scan_ndate(v, i, date , ndate, limba1, limba2, 
-                       grid, vrad_ccf,pixel,v_interval, n_v, n, Pp, t0,
-                       e,w , ip , a,lbda ,Rp, fe, fi, theta, ir, calc_rv, pixel_type, alphaB, alphaC,cb1): 
-    xyz2=np.zeros((ndate,3))
-    flux_planet=np.zeros((ndate,n_v+1))
-    ir=ir*pi/180.
-    i=i*pi/180.
-    theta=theta*pi/180.
     for idate in range(ndate):
-        xyz=planet_position_at_date(date[idate], Pp, t0, e, w, ip, a, lbda)
-        out=planet_area(xyz, grid, Rp,fe)
+        xyz = planet_position_at_date(
+            date[idate], Pp, t0, e, w, ip, a, lbda
+        )
+        out = planet_area(xyz, grid, Rp, fe)
+        xyz2[idate] = xyz
 
-        xyz2[idate]=xyz
-        if out[0]==1:
-            if pixel_type == 'ccf': 
-                flux_planet[idate]=planet_scan_rv(v, i, limba1, limba2, grid, vrad_ccf,pixel, 
-                        v_interval, n_v, n, out[1], out[2], out[3], out[4], xyz[1], xyz[2], Rp, fe, fi, theta, ir, calc_rv, alphaB, alphaC,cb1)
-            elif pixel_type == 'spectrum':
-                flux_planet[idate]=planet_scan_spectrum(v, i, limba1, limba2, grid, vrad_ccf,pixel,
-                                                        n_v, n, out[1], out[2], out[3], out[4], xyz[1], xyz[2], Rp, fe, fi, theta, ir, calc_rv, alphaB, alphaC, cb1)
+        if out[0]:
+            if pixel_type == "ccf":
+                flux_planet[idate] = planet_scan_rv(
+                    v,
+                    i,
+                    limba1,
+                    limba2,
+                    grid,
+                    vrad_ccf,
+                    ccf_profiles,
+                    ccf_mu,
+                    v_interval,
+                    n_v,
+                    n,
+                    out[1],
+                    out[2],
+                    out[3],
+                    out[4],
+                    xyz[1],
+                    xyz[2],
+                    Rp,
+                    fe,
+                    fi,
+                    theta,
+                    ir,
+                    calc_rv,
+                    alphaB,
+                    alphaC,
+                    cb1,
+                    n_sub_Planet,
+                )
+            elif pixel_type == "spectrum":
+                flux_planet[idate] = planet_scan_spectrum(
+                    v,
+                    i,
+                    limba1,
+                    limba2,
+                    grid,
+                    vrad_ccf,
+                    pixel,
+                    n_v,
+                    n,
+                    out[1],
+                    out[2],
+                    out[3],
+                    out[4],
+                    xyz[1],
+                    xyz[2],
+                    Rp,
+                    fe,
+                    fi,
+                    theta,
+                    ir,
+                    calc_rv,
+                    alphaB,
+                    alphaC,
+                    cb1,
+                    n_sub_Planet,
+                )
             else:
                 raise RuntimeError("Pixel type not supported. Choose between ccf and spectrum")
-        else:
-            pass
+
     # Split results for the flux and the sum_planet
     flux, sum_planet = flux_planet[:, :-1], flux_planet[:, -1]
 
     return flux, sum_planet, xyz2
 
-def precompile_functions():
-    print("Warming up JIT-compiled functions...")
-    # Dummy inputs
-    wave = np.linspace(5000e-10, 5010e-10, 2, dtype=np.float64)
-    flux = np.ones(2, dtype=np.float64)
-    coeffs = np.array([0.29, 0.34])
-    rv_arr = np.linspace(-20.0, 20.0, 81, dtype=np.float64)
-    ccf_arr = np.ones(81, dtype=np.float64)
-    grid = np.int32(2)
-    ar_grid = np.zeros((grid, grid), dtype=np.bool_)
+def precompile_functions(full=False):
+    """Warm up core Numba kernels, or all kernels when ``full=True``.
 
-    # Warm up simple functions
+    The full warmup compiles spectrum and transit specializations and can take
+    tens of seconds on a fresh install. It is opt in; ordinary package imports
+    leave Numba to compile only the kernels the application actually uses.
+    """
+    grid = 2
+    coeffs = np.array([0.29, 0.34], dtype=np.float64)
+    wave = np.linspace(5000.0, 5004.0, 2, dtype=np.float64)
+    spectrum_flux = np.ones_like(wave)
+    rv = np.linspace(-20.0, 20.0, 3, dtype=np.float64)
+    ccf = np.ones_like(rv)
+    ccf_profiles = ccf[None, :]
+    ccf_mu = np.array([0.5], dtype=np.float64)
+
+    # Core scalar and interpolation kernels are inexpensive to warm.
     planck_law(5000e-10, 5778.0)
     ld(0.1, 0.1, coeffs, 1)
-    linear_interpolator(wave, flux, wave)
+    linear_interpolator(wave, spectrum_flux, wave)
+    linear_interpolator_mu(rv, ccf_profiles, ccf_mu, 0.5, rv)
     doppler_shift_wave(wave, 1.0)
-    doppler_shift(wave, flux, 1.0)
-    vrot(2.0, 0.9, 0.1, 0.1, 0.0, 0.0, np.pi / 2, 0.0)
+    doppler_shift(wave, spectrum_flux, 1.0)
+    vrot(2.0, 0.9, 0.1, 0.1, 0.0, 0.0, np.pi / 2.0, 0.0)
     itot_flux(coeffs, 1, grid)
-
-    # Warm up itot_rv
     itot_rv(
-        2.0, 90.0, coeffs, 1, 0.0, 0.0, 0.0,
-        grid, rv_arr, ccf_arr, 20.0, np.int32(len(rv_arr))
+        2.0,
+        90.0,
+        coeffs,
+        1,
+        0.0,
+        0.0,
+        0.0,
+        grid,
+        rv,
+        ccf_profiles,
+        ccf_mu,
+        20.0,
+        len(rv),
     )
 
-    # Warm up ar_init / ar_phase / ar_area
-    xyz = ar_init(0.1, 0.0, 0.0, 90.0, 10)
-    xyz2 = ar_phase(xyz, 90.0, 0.0)
-    ar_area(xyz2, 10, grid)
+    if not full:
+        return
 
-    # Warm up ar_inverse_rotation
-    ar_inverse_rotation(np.array([0.9, 0.1, 0.1]), 0.0, 0.0, 90.0, 0.0)
-    #ar_scan_flux(90,[0,0],1,2,0,)
+    # Import spectrum classes only for the optional comprehensive warmup.
+    from .classes import SpectrumNumba, SpectrumNumbaInterpolated
 
-    # Warm up planet functions
-    planet_position_at_date(0.0, 10.0, 0.0, 0.0, 90.0, 90.0, 0.05, 90.0)
-    planet_area(np.array([0.0, 0.05, 0.0]), grid, 0.1, 1.0)
+    active_flux = np.linspace(0.9, 1.0, wave.size, dtype=np.float64)
+    mu_grid = np.array([0.0, 1.0], dtype=np.float64)
+    spectrum = SpectrumNumba(wave, spectrum_flux)
+    active_spectrum = SpectrumNumba(wave, active_flux)
+    spectrum_mu = SpectrumNumbaInterpolated(
+        wave,
+        np.column_stack((0.9 * spectrum_flux, spectrum_flux)),
+        mu_grid,
+    )
+    active_spectrum_mu = SpectrumNumbaInterpolated(
+        wave,
+        np.column_stack((0.9 * active_flux, active_flux)),
+        mu_grid,
+    )
+    ar_ccf = np.linspace(0.9, 1.0, rv.size, dtype=np.float64)
+
+    # Warm both supported spectrum representations.
+    for pixel in (spectrum, spectrum_mu):
+        itot_spectrum_par(
+            2.0, 90.0, coeffs, 1, 0.0, 0.0, 0.0, grid, pixel
+        )
+
+    # Warm the shared active-region geometry helpers.
+    region = ar_init(0.1, 0.0, 0.0, 90.0, 10)
+    projected_region = ar_phase(region, 90.0, 0.0)
+    ar_area(projected_region, 10, grid)
+    ar_inverse_rotation(
+        np.array([0.9, 0.1, 0.1]), 0.0, 0.0, 90.0, 0.0
+    )
+
+    surface_bounds = (0, 0, grid, grid)
+    orbit = (
+        25.0, 0.1, 10.0, 0.0, 0.0, 90.0, 90.0, 0.05, 90.0,
+        1.0, 1.0, 0.0, 0.0, 1,
+    )
+
+    def warm_active_region_scans(feature_type):
+        feature = (feature_type, coeffs, 1, 5778.0, 100.0, 5000.0)
+        ar_scan_flux(
+            90.0, coeffs, 1, grid,
+            1.0, 0.0, 0.0, 0.0,
+            *surface_bounds,
+            *feature,
+            np.zeros((grid, grid), dtype=np.bool_),
+            *orbit,
+        )
+        ar_scan_rv(
+            2.0, 90.0, coeffs, 1, 0.0, 0.0, 0.0,
+            grid, rv, ccf_profiles, ccf_mu,
+            ar_ccf[None, :], ccf_mu, 20.0, len(rv),
+            1.0, 0.0, 0.0, 0.0,
+            *surface_bounds,
+            *feature,
+            np.zeros((grid, grid), dtype=np.bool_),
+            *orbit,
+        )
+
+        # Warm the common quiet-spectrum type with both 1D and μ-dependent
+        # active-region spectra. Other jitclass combinations specialize on
+        # first use.
+        for pixel, pixel_ar in (
+            (spectrum, active_spectrum),
+            (spectrum, active_spectrum_mu),
+        ):
+            ar_scan_spectrum(
+                2.0, 90.0, coeffs, 1, 0.0, 0.0, 0.0,
+                grid, pixel, pixel_ar,
+                1.0, 0.0, 0.0, 0.0,
+                *surface_bounds,
+                *feature,
+                np.zeros((grid, grid), dtype=np.bool_),
+                *orbit,
+            )
+
+    for feature_type in (0, 1):
+        warm_active_region_scans(feature_type)
+
+    # Planet position, area, and transit scans.
+    planet = planet_position_at_date(
+        0.0, 10.0, 0.0, 0.0, 90.0, 90.0, 0.05, 90.0
+    )
+    _, iminy, iminz, imaxy, imaxz = planet_area(planet, grid, 0.9, 1.0)
+    planet_bounds = (iminy, iminz, imaxy, imaxz)
+
+    planet_scan_rv(
+        2.0, np.pi / 2.0, coeffs, 1, grid,
+        rv, ccf_profiles, ccf_mu, 20.0, len(rv), len(ccf),
+        *planet_bounds,
+        planet[1], planet[2], 0.9, 1.0, 1.0, 0.0, 0.0, 1,
+        0.0, 0.0, 0.0,
+    )
+    for pixel in (spectrum, spectrum_mu):
+        planet_scan_spectrum(
+            2.0, np.pi / 2.0, coeffs, 1, grid,
+            wave, pixel, len(rv), len(wave),
+            *planet_bounds,
+            planet[1], planet[2], 0.9, 1.0, 1.0, 0.0, 0.0, 1,
+            0.0, 0.0, 0.0,
+        )
+
+    # Cross-correlation helpers.
+    calculate_ccf(wave, spectrum_flux, wave, spectrum_flux)
+    calculate_ccf_with_mask(
+        wave,
+        spectrum_flux,
+        wave,
+        np.ones_like(wave),
+        np.array([-1000.0, 1000.0, 1000.0]),
+    )
