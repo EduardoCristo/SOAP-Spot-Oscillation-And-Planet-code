@@ -12,3 +12,6 @@ better_uniform
 intervaltree
 requests
 ldtk
+bilby>=2.8
+emcee>=3.1
+h5py>=3

@@ -1600,54 +1600,149 @@ def triangular(t, Amax, tmax, lifetime, factor=0.1, return_visible_window=False)
 
 
 class CCFFromSpectra(CCF):
-    """Build instrument-style CCF profiles from SOAP spectrum objects.
+    """Build SOAP CCF profile(s) from one spectrum or a μ-grid of spectra.
 
     Parameters
     ----------
     spectrum : Spectrum or (wave, flux)
-        A single spectrum or a grid of spectra. Spectrum grids use the SOAP
-        convention ``flux.shape == (n_wave, n_mu)`` and provide ``μ`` (or the
-        ``mu`` argument). A grid supplied as arrays may have shape
-        ``(n_mu, n_wave)`` or ``(n_wave, n_mu)``.
+        Input spectrum. A SOAP spectrum object must expose one-dimensional
+        ``wave`` and either one-dimensional ``flux`` or a two-dimensional
+        ``flux`` grid. For a grid, SOAP objects conventionally store
+        ``flux.shape == (n_wave, n_mu)`` and provide the matching ``μ`` or
+        ``mu`` coordinate. A ``(wave, flux)`` pair accepts either grid layout:
+        ``(n_mu, n_wave)`` or ``(n_wave, n_mu)``. Wavelengths must be finite,
+        strictly increasing, and expressed in the same units and wavelength
+        medium as the template or mask. Flux values must be finite.
     instrument : str or dict, optional
-        Instrument label or configuration. A configuration may contain
-        ``name``, ``resolution``, ``mask``, ``template``, ``rv_range``, and
-        ``rv_step``. A string is metadata only; this class does not bundle
-        external instrument masks.
+        Optional instrument label or configuration. A string is saved as
+        metadata in ``instrument``; it does not load instrument data. A dict
+        may provide ``name``, ``resolution``, ``mask``, ``template``,
+        ``rv_range``, and ``rv_step``. Non-``None`` keyword values for
+        ``mask``, ``template``, and ``resolution`` take precedence over the
+        corresponding dict entries. If present, ``rv_range`` and ``rv_step``
+        in the dict replace the corresponding keyword/default values.
     mask : (wave, weight) or dict, optional
-        Weighted line mask, with wavelengths in the same wavelength medium
-        and units as the input spectrum. Dict form uses ``wave`` and
-        ``weight`` keys. Exactly one of ``mask`` and ``template`` is required.
+        Weighted line mask for a weighted-mask CCF. Supply either a pair of
+        matching one-dimensional arrays or a dict with ``wave`` and
+        ``weight`` keys. Mask wavelengths must use the same units and
+        wavelength medium as the input spectrum; weights must be finite.
+        Exactly one of ``mask`` and ``template`` must be supplied (directly
+        or through ``instrument``).
     template : Spectrum or (wave, flux), optional
-        Spectrum template to cross-correlate against. It should already use
-        the desired wavelength sampling and instrumental resolution.
+        One-dimensional template spectrum for a template-based CCF. It may be
+        a spectrum object with ``wave`` and ``flux`` attributes or a pair of
+        arrays. It must use the same wavelength units and medium as the input
+        spectrum. If ``resolution`` is set, the input spectrum is convolved
+        here, so supply a template already sampled and broadened at the
+        desired resolution. With ``resolution=None``, no wavelength-space
+        instrumental convolution is done by this class.
     rv_range : tuple, optional
-        ``(minimum, maximum, step)`` in km/s. The maximum is exclusive.
+        Velocity sampling in km/s: ``(minimum, maximum)`` or
+        ``(minimum, maximum, step)``. The maximum is exclusive, as with
+        ``numpy.arange``. The resulting grid must contain at least three
+        points. The default is ``(-20, 20)``; when only endpoints are given,
+        ``rv_step`` sets the step.
     rv_step : float, optional
-        Velocity step in km/s when ``rv_range`` contains only its endpoints.
+        Positive velocity step in km/s. Used when ``rv_range`` contains only
+        its endpoints; a three-element ``rv_range`` supplies its own step.
     resolution : int, optional
-        Instrument resolving power to which input spectra should be
-        convolved before cross-correlation.
+        Positive resolving power ``R = λ / Δλ`` used to convolve each input
+        spectrum before cross-correlation. The template is not convolved by
+        this class. ``None`` leaves the input spectra unconvolved and marks
+        the returned CCF as unconvolved, allowing a later simulation to apply
+        its instrumental profile.
     mu : array-like, optional
-        μ coordinate for an input spectrum grid that does not provide ``μ``.
+        One-dimensional, finite, strictly increasing μ coordinate for a 2D
+        spectrum grid supplied as arrays. It must have one value per profile.
+        A single 1D spectrum must not be given μ coordinates. For a spectrum
+        object, coordinates are read from its ``μ`` or ``mu`` attribute when
+        this argument is omitted. μ is the projected center-to-limb
+        coordinate (usually from 0 at the limb to 1 at disk center).
     normalize : bool, optional
-        Normalize each CCF to its continuum level, estimated from the upper
-        10% of the RV samples. The RV range should include continuum wings
-        outside the absorption trough. Defaults to True.
+        Normalize each resulting CCF to its continuum, estimated from the
+        upper 10% of its RV samples. The RV grid should include continuum
+        wings outside the absorption trough. Defaults to True. This is in
+        addition to the continuum normalization applied to the input spectra
+        before cross-correlation.
+
+    Returns
+    -------
+    CCFFromSpectra
+        A CCF object. A single spectrum produces one profile; a spectrum grid
+        produces one profile per μ, all on the shared ``rv`` grid.
+
+    Attributes
+    ----------
+    rv : astropy.units.Quantity
+        Radial-velocity sampling in km/s.
+    rv_grid : numpy.ndarray
+        The same velocity samples as plain floating-point values in km/s.
+    wave : numpy.ndarray
+        Validated input wavelength samples.
+    mu : numpy.ndarray or None
+        Strictly increasing μ coordinates for a grid, or ``None`` for a
+        single spectrum.
+    ccfs : numpy.ndarray, shape (1, n_rv) or (n_mu, n_rv)
+        Final CCF intensity profile(s). A single profile is stored as one row;
+        grid rows follow increasing μ.
+    ccf : numpy.ndarray
+        Alias for ``intensity`` for a single profile or ``intensity_grid`` for
+        a μ-grid, retained as a convenient direct CCF representation.
+    intensity, intensity_grid : numpy.ndarray
+        Inherited CCF fields. ``intensity`` is the single profile (or the
+        middle-μ profile for a grid); ``intensity_grid`` is ``None`` for one
+        profile and the full ``(n_mu, n_rv)`` array for a grid.
+    instrument, resolution, convolved, normalize :
+        Configuration metadata and processing flags.
+
+    Processing
+    ----------
+    Each input spectrum is optionally convolved at ``resolution`` and then
+    divided by a linear continuum fit to its brightest 1% of samples. With a
+    template, the code cross-correlates the non-negative absorption depths
+    ``max(1 - flux, 0)`` of the input and template, removes the outer-RV-wing
+    overlap background, and scales by the total template line depth. Matching
+    absorption lines therefore form a downward CCF trough with continuum near
+    one. With a mask, the weighted-mask CCF routine is used instead. Finally,
+    ``normalize=True`` normalizes each profile from the upper 10% of its RV
+    samples. This last step assumes the RV range contains continuum wings.
 
     Notes
     -----
-    Input spectra and templates are continuum-normalized before cross
-    correlation. Template CCFs correlate absorption-line depths and are
-    oriented as downward troughs, matching SOAP's CCF convention; the
-    weighted-mask routine already has this orientation. The optional
-    :mod:`iCCF` package is used only by
-    :meth:`indicators` to measure line-profile indicators from a CCF.
-    For μ grids, :meth:`at_mu` linearly interpolates the CCF profile at the
-    requested μ, with endpoint clamping matching :class:`Spec_mu` behavior.
-    The result is also a :class:`CCF`, so it can be supplied directly as a
-    quiet or active-region profile to :class:`SOAP.Simulation`; grid profiles
-    are then interpolated across the stellar disk.
+    Input spectra and templates are continuum-normalized before template
+    cross-correlation. Template CCFs use absorption-line depths and point
+    downward, matching SOAP's CCF convention; the weighted-mask routine
+    already returns that orientation. Use :meth:`at_mu` to extract or linearly
+    interpolate one profile from a grid; values outside the supplied μ range
+    are clamped to the nearest endpoint. A returned profile is a standard
+    :class:`CCF` and can be supplied as ``pixel`` or ``pixel_ar`` to
+    :class:`SOAP.Simulation`. A full grid passed as ``pixel`` is interpolated
+    at each stellar surface element's projected μ. The optional :mod:`iCCF`
+    package is only needed when calling :meth:`indicators`.
+
+    Examples
+    --------
+    Build a single CCF from a spectrum object and a matching template::
+
+        ccf = SOAP.CCFFromSpectra(
+            quiet_spectrum,
+            template=(quiet_spectrum.wave, quiet_spectrum.flux),
+            rv_range=(-30.0, 30.5, 0.5),
+            resolution=None,
+        )
+        ccf.plot()
+
+    Build a μ-dependent grid from ``spec_mu`` (whose ``flux`` is shaped
+    ``(n_wave, n_mu)`` and carries its μ coordinates)::
+
+        ccf_grid = SOAP.CCFFromSpectra(
+            spec_mu,
+            template=(spec_mu.wave, spec_mu.flux[:, 0]),
+            rv_range=(-30.0, 30.5, 0.5),
+            resolution=None,
+        )
+        profile_at_half = ccf_grid.at_mu(0.5)
+        # ccf_grid.ccfs has shape (n_mu, n_rv)
     """
 
     def __init__(

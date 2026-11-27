@@ -340,6 +340,10 @@ class Simulation:
         Wavelength used for Planck temperature contrasts, in Angstrom.
     verbose : bool
         Whether to print progress messages.
+    data : SOAP.SimulationData
+        Optional observations used by ``fit.run()``.
+    fit : SOAP.SimulationFit
+        Bilby fitting configuration attached to this simulation.
 
     Methods
     -------
@@ -347,6 +351,8 @@ class Simulation:
         Calculate flux and spectroscopic signals over rotation phases.
     run_itot
         Calculate or retrieve the quiet-star integrated profile and flux.
+    fit.run
+        Fit the assigned observations using the configuration in ``sim.fit``.
     config_export
         Return configuration assignments as a Python source string.
     """
@@ -494,6 +500,11 @@ class Simulation:
         if self._ccf_mode:
             self.pixel.vrot = self.star.vrot
             _precompile_gauss(self.pixel.rv)
+
+        from .fit import SimulationData, SimulationFit
+
+        self.data = SimulationData()
+        self.fit = SimulationFit(self)
 
     # CCF mode or spectrum mode?
     @property
@@ -669,13 +680,18 @@ class Simulation:
         interval=100,
         repeat=True,
         frame_step=1,
+        master_spectrum=None,
     ):
         """Create an animated visualization of a simulation output.
 
         Other arguments are forwarded to
         :func:`SOAP.visualizer.animate_visualization`. ``frame_step`` renders
         every Nth output sample, reducing the time needed to generate notebook
-        HTML. It defaults to 1 (all samples).
+        HTML. It defaults to 1 (all samples). Use ``plot_type="spectrum"``
+        for a spectrum-mode simulation to animate its disk-integrated
+        spectrum alongside the rotating stellar surface. Optionally pass
+        ``master_spectrum`` to divide the animated spectrum by a fixed
+        reference spectrum.
         """
         return animate_visualization(
             self,
@@ -687,6 +703,7 @@ class Simulation:
             interval,
             repeat,
             frame_step=frame_step,
+            master_spectrum=master_spectrum,
         )
 
     def plot_surface(self, psi=None, fig=None, colors=("m", "b"), plot_time=None):
@@ -1451,6 +1468,10 @@ class Simulation:
 
         # run over all of simulation's attributes
         for key1 in self.__dict__.keys():
+
+            # Observations and fit settings are runtime state, not model config.
+            if key1 in {"data", "fit"}:
+                continue
 
             # skip some values
             if not show_all:

@@ -1,0 +1,28 @@
+Metadata-Version: 2.4
+Name: SOAP
+Version: 4.0.0
+Summary: Spots, oscillations and planets
+Author-email: IA <geral@iastro.pt>
+License: GPL-3.0-or-later
+Project-URL: Source, https://github.com/EduardoCristo/SOAP-Spot-Oscillation-And-Planet-code
+Keywords: astronomy,astrophysics,spectroscopy
+License-File: LICENSE.md
+Requires-Dist: numpy
+Requires-Dist: scipy
+Requires-Dist: matplotlib
+Requires-Dist: astropy
+Requires-Dist: numba
+Requires-Dist: iCCF
+Requires-Dist: joblib
+Requires-Dist: pandas
+Requires-Dist: expecto
+Requires-Dist: airvacuumvald
+Requires-Dist: better_uniform
+Requires-Dist: intervaltree
+Requires-Dist: requests
+Requires-Dist: ldtk
+Provides-Extra: fit
+Requires-Dist: bilby>=2.8; extra == "fit"
+Requires-Dist: emcee>=3.1; extra == "fit"
+Requires-Dist: h5py>=3; extra == "fit"
+Dynamic: license-file

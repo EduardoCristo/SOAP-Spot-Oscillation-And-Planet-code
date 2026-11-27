@@ -58,6 +58,9 @@ nav:
       - Spot-Crossing Transit & Absorption Time-Series: notebooks/Transit_time_spot_crossing.ipynb
       - Transit time-series (RV + phot): notebooks/RV_phot_transit.ipynb
       - Transit time-series AR crossing (RV + phot): notebooks/RV_phot_AR_crossing.ipynb
+      - PHOENIX Single-CCF Simulation: notebooks/CCF_from_spectra.ipynb
+      - μ-Grid CCF Simulation: notebooks/CCF_grid_from_spectra.ipynb
+      - Joint MCMC Spot-Recovery Validation: notebooks/MCMC_spot_recovery_validation.ipynb
 
 
   - API Reference:

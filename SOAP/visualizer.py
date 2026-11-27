@@ -243,10 +243,26 @@ def visualize(sim, out, plot_type, lim=None, ref_wave=None, plot_lims=None, show
 
 def animate_visualization(
     sim, out, plot_type, lim, ref_wave, plot_lims,
-    interval=100, repeat=True, frame_step=1
+    interval=100, repeat=True, frame_step=1, master_spectrum=None
 ):
     """
     Animate stellar surface and spectra.
+
+    Parameters
+    ----------
+    plot_type : {"rv", "flux", "tr", "shadow", "spectrum"}
+        Select the animated series shown next to the stellar surface.
+        ``"spectrum"`` requires a spectrum-mode simulation after
+        :meth:`SOAP.Simulation.calculate_signal`; it updates the disk-integrated
+        spectrum at each output phase.
+    master_spectrum : Spectrum, (wave, flux), or array-like, optional
+        Static reference spectrum used to divide each simulated spectrum in
+        spectrum mode. A spectrum object must expose one-dimensional ``wave``
+        and ``flux`` arrays; a pair supplies those arrays directly. A
+        one-dimensional flux array is interpreted on ``sim.pixel.wave``.
+        Differently sampled reference spectra are interpolated onto the
+        simulation wavelength grid and must cover its full range. Only used
+        with ``plot_type="spectrum"``.
 
     Active regions use the original SOAP ar_init()/ar_phase()
     geometry. They are rendered as rasterized masks with imshow;
@@ -403,11 +419,62 @@ def animate_visualization(
         color_label = "Local RV (km/s)"
         cmap_s = star_gradient
 
+    elif plot_type == "spectrum":
+
+        if sim._ccf_mode:
+            raise ValueError("plot_type='spectrum' requires a spectrum-mode simulation.")
+        if not hasattr(sim, "pixel_tot"):
+            raise ValueError("Run calculate_signal before animating spectra.")
+        data_to_plot = val
+        points_to_plot = np.asarray(sim.pixel_tot)
+        if points_to_plot.ndim != 2 or points_to_plot.shape[0] != len(psi):
+            raise ValueError("The simulated spectrum time series must have shape (n_phase, n_wave).")
+        if master_spectrum is None:
+            master_wave = master_flux = None
+        elif hasattr(master_spectrum, "wave") and hasattr(master_spectrum, "flux"):
+            master_wave = np.asarray(master_spectrum.wave, dtype=float)
+            master_flux = np.asarray(master_spectrum.flux, dtype=float)
+        elif isinstance(master_spectrum, dict):
+            try:
+                master_wave = np.asarray(master_spectrum["wave"], dtype=float)
+                master_flux = np.asarray(master_spectrum["flux"], dtype=float)
+            except KeyError as exc:
+                raise ValueError("master_spectrum dictionaries need 'wave' and 'flux'.") from exc
+        elif isinstance(master_spectrum, (tuple, list)) and len(master_spectrum) == 2:
+            master_wave = np.asarray(master_spectrum[0], dtype=float)
+            master_flux = np.asarray(master_spectrum[1], dtype=float)
+        else:
+            master_flux = np.asarray(master_spectrum, dtype=float)
+            master_wave = np.asarray(sim.pixel.wave, dtype=float)
+        if master_spectrum is not None:
+            if (
+                master_wave.ndim != 1
+                or master_flux.ndim != 1
+                or master_wave.shape != master_flux.shape
+                or master_wave.size < 2
+                or np.any(~np.isfinite(master_wave))
+                or np.any(~np.isfinite(master_flux))
+                or np.any(np.diff(master_wave) <= 0)
+                or np.any(master_flux <= 0)
+            ):
+                raise ValueError("master_spectrum must contain matching finite 1D wavelengths and positive fluxes.")
+            simulation_wave = np.asarray(sim.pixel.wave, dtype=float)
+            if master_wave[0] > simulation_wave[0] or master_wave[-1] < simulation_wave[-1]:
+                raise ValueError("master_spectrum must cover the full simulation wavelength range.")
+            master_flux = np.interp(simulation_wave, master_wave, master_flux)
+            points_to_plot = points_to_plot / master_flux[None, :]
+        color_label = "Local RV (km/s)"
+        cmap_s = star_gradient
+
+    elif master_spectrum is not None:
+
+        raise ValueError("master_spectrum is only supported with plot_type='spectrum'.")
+
     else:
 
         raise ValueError(
             "Invalid plot_type. "
-            "Choose 'rv', 'flux', 'tr', or 'shadow'."
+            "Choose 'rv', 'flux', 'tr', 'shadow', or 'spectrum'."
         )
 
     # ======================================================================
@@ -479,7 +546,7 @@ def animate_visualization(
 
     sm.set_array([])
 
-    if sim.has_planet:
+    if sim.has_planet and plot_type != "spectrum":
         animation_indices = np.arange(len(psi))[~phase_mask]
     else:
         animation_indices = np.arange(len(psi))
@@ -1163,7 +1230,8 @@ def animate_visualization(
 
     if plot_type in (
         "tr",
-        "shadow"
+        "shadow",
+        "spectrum",
     ):
 
         if sim._ccf_mode == False:
@@ -1217,7 +1285,7 @@ def animate_visualization(
                 "Absorption (%)"
             )
 
-        else:
+        elif plot_type == "shadow":
 
             x_right = (
                 x_array
@@ -1257,15 +1325,55 @@ def animate_visualization(
                 "Flux"
             )
 
-        axs[1].set_xlabel(
-            r"$\lambda$+"
-            + str(ref_wave)
-            + "("
-            + r"$\AA$"
-            + ")"
-        )
+        else:
 
-        if lim:
+            x_right = x_array
+            y0 = points_to_plot[sel[0]]
+            line_spec, = axs[1].plot(
+                x_right,
+                y0,
+                color="C0",
+                alpha=0.9,
+                label=("Phase spectrum / master" if master_spectrum is not None else "Phase spectrum"),
+            )
+            if master_spectrum is not None:
+                reference_line, = axs[1].plot(
+                    x_right,
+                    np.ones_like(x_right),
+                    color="k",
+                    linestyle="--",
+                    linewidth=1,
+                    alpha=0.6,
+                )
+                right_artists.append(reference_line)
+                axs[1].set_ylabel("Flux / master spectrum")
+            else:
+                axs[1].set_ylabel("Normalized flux")
+
+        if plot_type == "spectrum":
+            axs[1].set_xlabel(r"Wavelength [$\AA$]")
+            spectrum_min = np.nanmin(points_to_plot)
+            spectrum_max = np.nanmax(points_to_plot)
+            spectrum_margin = max((spectrum_max - spectrum_min) * 0.05, 1e-6)
+            if plot_lims:
+                axs[1].set_ylim(plot_lims[0], plot_lims[1])
+            else:
+                axs[1].set_ylim(
+                    spectrum_min - spectrum_margin,
+                    spectrum_max + spectrum_margin,
+                )
+        else:
+            axs[1].set_xlabel(
+                r"$\lambda$+"
+                + str(ref_wave)
+                + "("
+                + r"$\AA$"
+                + ")"
+            )
+
+        if lim and plot_type == "spectrum":
+            axs[1].set_xlim(lim[0], lim[1])
+        elif lim:
 
             axs[1].set_xlim(
                 lim[0] - ref_wave,
@@ -1279,7 +1387,7 @@ def animate_visualization(
                 np.max(x_array)
             )
 
-        if plot_lims:
+        if plot_lims and plot_type != "spectrum":
 
             axs[1].set_ylim(
                 plot_lims[0],
@@ -1510,7 +1618,8 @@ def animate_visualization(
 
         if plot_type in (
             "tr",
-            "shadow"
+            "shadow",
+            "spectrum",
         ):
 
             data_frame = np.searchsorted(animation_indices, idx)
@@ -1524,25 +1633,30 @@ def animate_visualization(
                     ][data_frame]
                 ) * 100
 
-            else:
+            elif plot_type == "shadow":
 
                 ydat = points_to_plot[
                     ~phase_mask
                 ][data_frame]
 
+            else:
+
+                ydat = points_to_plot[idx]
+
             line_spec.set_ydata(
                 ydat
             )
 
-            line_spec.set_color(
-                cmap(
-                    norm(
-                        planet_phases[
-                            ~phase_mask
-                        ][data_frame]
+            if plot_type in ("tr", "shadow"):
+                line_spec.set_color(
+                    cmap(
+                        norm(
+                            planet_phases[
+                                ~phase_mask
+                            ][data_frame]
+                        )
                     )
                 )
-            )
 
         else:
 

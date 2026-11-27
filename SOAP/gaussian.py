@@ -140,16 +140,20 @@ def compute_rv_fwhm_bis_2d(rv: np.ndarray, ccf: np.ndarray):
 
 @numba.njit(cache=True)
 def fast_convolve(λ, R, wave, flux, Nfwhm):
-    """IP convolution multiplication step for a single wavelength value."""
+    """Convolve one output wavelength using the local Gaussian support."""
     fwhm = λ / R
-    # mask of wavelength range within Nfwhm of λ
-    index_mask = (wave > (λ - Nfwhm * fwhm)) & (wave < (λ + Nfwhm * fwhm))
-    flux_2convolve = flux[index_mask]
+    half_width = Nfwhm * fwhm
+    # The wavelength grid is sorted. Locate only samples in the Gaussian
+    # support instead of scanning the full spectrum for every output point.
+    start = np.searchsorted(wave, λ - half_width, side="right")
+    stop = np.searchsorted(wave, λ + half_width, side="left")
+    wave_window = wave[start:stop]
+    flux_window = flux[start:stop]
 
     # Gaussian Instrument Profile for given resolution and wavelength
-    inst_profile = unit_gauss(λ, fwhm, wave[index_mask])
+    inst_profile = unit_gauss(λ, fwhm, wave_window)
 
-    sum_val = np.sum(inst_profile * flux_2convolve)
+    sum_val = np.sum(inst_profile * flux_window)
     # Correct for the effect of convolution with non-equidistant positions
     unitary_val = np.sum(inst_profile)
 
@@ -161,7 +165,7 @@ def ip_convolution(wave: np.ndarray, flux: np.ndarray, R: int, Nfwhm: int = 5):
     """Spectral convolution to resolution `R`.
 
     Args:
-        wave (ndarray): Wavelength array of the spectrum to be convolved.
+        wave (ndarray): Increasing wavelength array of the spectrum to be convolved.
         flux (ndarray): Flux array of the spectrum to be convolved.
         R (int): Desired resolution to convolve to.
         Nfwhm (int, optional): Number of FWHM of Gaussian convolution kernel used as edge buffer. Default is 5.
