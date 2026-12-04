@@ -328,6 +328,20 @@ class Simulation:
     pixel_ar : SOAP.CCF, SOAP.Spectrum, or None
         Active-region pixel profile. CCF grids are interpolated at each
         surface point's projected μ in the same way as the quiet profile.
+    pixel_flux : ndarray
+        Normalized disk-integrated profile with the active-region brightness
+        contrast applied while retaining the quiet-surface velocity field.
+    pixel_bconv : ndarray
+        Normalized disk-integrated profile for the convective-blueshift
+        channel. Active-region surface elements use the active-region profile
+        without the star's additional ``cb1`` velocity shift; the quiet
+        convective shift remains outside active regions. This channel omits
+        the active-region intensity contrast, but retains the supplied
+        active-region profile shape.
+    pixel_tot : ndarray
+        Normalized disk-integrated profile with both active-region brightness
+        contrast and the active-region velocity treatment applied. During a
+        modeled transit, it also includes the planetary occultation.
     active_regions : list of SOAP.ActiveRegion
         Active regions included in the simulation.
     nrho : int
@@ -885,6 +899,20 @@ class Simulation:
             ``skip_rv`` is true, it also includes ``rv``, ``rv_bconv``,
             ``rv_flux``, ``ccf_fwhm``, ``ccf_bis``, and the quiet-star
             integration fields. ``ccf_depth`` is currently ``None``.
+
+        Notes
+        -----
+        The stored profile arrays ``pixel_flux``, ``pixel_bconv``, and
+        ``pixel_tot`` are full disk-integrated profiles, normalized at each
+        phase. ``pixel_flux`` applies the active-region brightness contrast
+        while retaining the quiet velocity field. ``pixel_bconv`` replaces
+        the quiet convectively shifted profile over active regions with the
+        active-region profile without the additional ``cb1`` shift, but
+        omits the brightness contrast factor. The supplied active-region
+        profile shape remains part of this channel. ``pixel_tot`` applies both
+        effects.
+        Thus ``pixel_bconv`` is a profile used to measure the convective
+        channel, not an isolated additive RV correction.
 
         Raises
         ------

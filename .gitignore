@@ -5,3 +5,4 @@ data/IAGatlas
 docs/notebooks/MCMC_spot_recovery_validation.ipynb
 docs/notebooks/generate_spot_recovery_data.py
 docs/notebooks/bilby_out
+class

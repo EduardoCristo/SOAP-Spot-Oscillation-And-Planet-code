@@ -56,6 +56,7 @@ nav:
       - Transit & Absorption Time-Series: notebooks/Transit_time_series.ipynb
       - Transit Local Profiles: notebooks/Doppler_shadow.ipynb
       - Spot-Crossing Transit & Absorption Time-Series: notebooks/Transit_time_spot_crossing.ipynb
+      - Spot-Crossing Transmission: Convection Inhibition: notebooks/Transit_time_spot_crossing_convection.ipynb
       - Transit time-series (RV + phot): notebooks/RV_phot_transit.ipynb
       - Transit time-series AR crossing (RV + phot): notebooks/RV_phot_AR_crossing.ipynb
       - PHOENIX Single-CCF Simulation: notebooks/CCF_from_spectra.ipynb
